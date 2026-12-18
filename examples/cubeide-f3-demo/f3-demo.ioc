@@ -1,0 +1,5 @@
+#MicroXplorer Configuration settings - do not modify
+Mcu.UserName=STM32F303RETx
+MxCube.Version=6.14.1
+ProjectManager.FirmwarePackage=STM32Cube FW_F3 V1.12.0
+ProjectManager.ProjectName=f3-demo

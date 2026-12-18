@@ -1,0 +1,50 @@
+# Copy to your project folder as flashwarden.yaml, only if the project needs it.
+# Paths are relative to this file. supplier, contact, license and
+# copyright_holders can live in ~/.config/flashwarden/defaults.yaml instead (see
+# defaults.example.yaml), and copied libraries in your library list (see
+# library.example.yaml); values here win over both.
+supplier: Acme
+contact: security@acme.example   # email or web address of the SBOM creator
+# license: LicenseRef-Proprietary   # SPDX licence of your own code
+product: sensor-fw
+version: "1.0.0"          # used if the sources are not in git
+# variant: eu-868         # product variant; --variant on the command line wins
+# copyright_holders: [Acme GmbH, A. Person]   # names in copyright lines that mean "ours"
+components:
+  - name: sensor-app      # your own code, by folder
+    paths: [Core/, App/]
+# vendored:               # third-party trees, named instead of guessed from folders
+#   - path: Middlewares/Third_Party/acme-crypto
+#     name: acme-crypto
+#     version: "2.3.1"    # optional: else read from its files or git, else unknown
+#     supplier: Acme Crypto Ltd
+#     license: BSD-3-Clause
+#     purl: pkg:github/acme/crypto@v2.3.1     # optional, for CVE matching later
+#     cpe: cpe:2.3:a:acme:crypto:2.3.1:*:*:*:*:*:*:*
+#   - path: Drivers/c_lib   # copied in with no version: say where from and when
+#     name: c_lib
+#     source: https://git.example.com/c_lib   # URL or text
+#     copied_on: "2021-03"                    # "YYYY", "YYYY-MM" or "YYYY-MM-DD", in quotes
+#     license: LicenseRef-Proprietary
+# opaque:                 # binaries the build cannot show you
+#   - name: STM32WB5x BLE stack (full)
+#     version: "1.17.0"
+#     supplier: STMicroelectronics
+#     sha256: "3b1c…"        # 64 hex digits, in quotes
+#     file: Binaries/stm32wb5x_BLE_Stack_full_fw.bin   # optional: checked against sha256
+#     source: STM32CubeWB 1.17.0, Projects/STM32WB_Copro_Wireless_Binaries   # or a URL
+#     license: LicenseRef-ST-SLA0044
+#     support_end: 2028-12-31
+#     shipped: separately    # flashed on its own; in-image if linked into this firmware
+#   - name: Vendor DSP library
+#     version: "4.1"
+#     supplier: Vendor Inc
+#     file: Lib/libvendor_dsp.a  # a library the linker used: this entry describes it
+#     shipped: in-image
+# images:                  # other files you ship, relative to this file
+#   - Release/sensor-fw-signed.bin
+# overrides:
+#   - component: openblt
+#     license: LicenseRef-Feaser-Commercial   # if you hold the commercial licence
+#   - component: mcuboot-st
+#     version: "1.7.2"                        # when it cannot be read from files

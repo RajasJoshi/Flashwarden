@@ -1,0 +1,18 @@
+# A library you copy into projects, recognised in any of them. Put it in
+# ~/.config/flashwarden/libraries/ as NAME.yaml, one library per file. Write it with
+# 'flashwarden library NAME --folder DIR' (or --evidence out/evidence.json), which
+# records the file hashes for you, then fill in the details.
+name: c_lib
+folders: [c_lib]            # folder names that mark it (default: its name)
+# version: "2.1"            # if known: then CVE databases can be matched to it
+supplier: Example Drives GmbH
+license: LicenseRef-Proprietary
+source: https://git.example.com/c_lib      # where it was copied from: URL or text
+copied_on: "2021-03"                       # "YYYY", "YYYY-MM" or "YYYY-MM-DD", in quotes
+# purl: pkg:generic/c_lib
+# cpe: cpe:2.3:a:example:c_lib:*:*:*:*:*:*:*:*
+files:                      # path inside the library: SHA-256, or a list for several copies
+  ctr_lib/ramp/ramp.c: "0000000000000000000000000000000000000000000000000000000000000000"
+  ctr_lib/ramp/ramp.h:
+    - "1111111111111111111111111111111111111111111111111111111111111111"
+    - "2222222222222222222222222222222222222222222222222222222222222222"

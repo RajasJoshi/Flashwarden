@@ -1,0 +1,20 @@
+name: Feature request
+description: Support for a build system, library, output format or check
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The firmware, toolchain or workflow, and what Flashwarden misses today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+  - type: textarea
+    id: example
+    attributes:
+      label: Example files
+      description: A small, shareable example (a .cproject, a linker map excerpt, a Zephyr build layout) if it helps.

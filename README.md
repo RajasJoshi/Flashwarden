@@ -1,0 +1,524 @@
+# Flashwarden
+
+[![CI](https://github.com/RajasJoshi/flashwarden/actions/workflows/ci.yml/badge.svg)](https://github.com/RajasJoshi/flashwarden/actions/workflows/ci.yml)
+[![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
+![Python 3.10 to 3.14](https://img.shields.io/badge/python-3.10%20to%203.14-blue.svg)
+
+Firmware SBOM and security tooling for microcontrollers.
+
+Today Flashwarden makes SPDX 3.0.1 SBOMs for MCU firmware from the build
+itself: every compiled file, the library it belongs to, and whether it reached
+the linked image. Vulnerability (CVE) checks are planned; this version lists
+components with no version for checking by hand.
+
+Handles **C firmware, bare metal or FreeRTOS, built with STM32CubeIDE managed
+builds**, and **Zephyr** build folders. `flashwarden check` builds a CubeIDE
+project, writes and checks its SBOM and runs code checks (compiler warnings,
+cppcheck with optional MISRA, clang-tidy, complexity, stack usage), locally or
+as a GitHub Action; see [Firmware check](#firmware-check).
+
+Flashwarden was called MCUSBOM up to 0.3.4; see [Coming from MCUSBOM](#coming-from-mcusbom).
+
+## Install
+
+Flashwarden needs Python 3.10 or later. With [pipx](https://pipx.pypa.io):
+
+```sh
+pipx install "flashwarden[check] @ git+https://github.com/RajasJoshi/flashwarden@v0.3.6"
+```
+
+`[check]` adds spdx-python-model for the SPDX check in `flashwarden check`;
+leave it out if you only scan. Or download a file from the
+[releases page](https://github.com/RajasJoshi/flashwarden/releases):
+
+| File | Install |
+| --- | --- |
+| `flashwarden-0.3.6-py3-none-any.whl` | `pipx install "./flashwarden-0.3.6-py3-none-any.whl[check]"` |
+| `flashwarden_0.3.6_all.deb` (Debian 12+, Ubuntu 22.04+) | `sudo apt install ./flashwarden_0.3.6_all.deb` |
+| `flashwarden-0.3.6-1-any.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.3.6-1-any.pkg.tar.zst` |
+| `PKGBUILD` (Arch Linux, built on your machine) | `makepkg -si` in a folder with only that file |
+
+The .deb and Arch packages install `/usr/bin/flashwarden` with the SPDX check
+included; the tools `flashwarden check` runs are suggested dependencies
+(`make`, the Arm GNU toolchain, `cppcheck`, `clang-tidy`/`clang`). Each
+release lists its files' SHA-256 in `SHA256SUMS`, and their build provenance
+can be checked with `gh attestation verify FILE --repo RajasJoshi/flashwarden`.
+From a clone, run `pipx install --force ".[check]"` (`--force` replaces an
+earlier install). Flashwarden is not on PyPI or the AUR yet.
+
+## Use
+
+Build your firmware first (CubeIDE: with the linker map enabled), then:
+
+```sh
+flashwarden scan --cubeide path/to/project --config Release -o out/
+flashwarden scan --zephyr path/to/build -o out/     # sysbuild: one SBOM per image
+flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-id "$CI_RUN" -o out/
+```
+
+| Output | Contents |
+| --- | --- |
+| `firmware.spdx.json` | The SBOM: packages, versions, licences, dependencies, image hashes. No source file names. |
+| `summary.md` | Table of components and warnings |
+| `evidence.json` | Every compiled file with its hash, whether it reached the image, and where its component's version came from (`version_from`, `version_detail`). Keep it private; CVE filtering will need it. |
+
+| Option | Meaning |
+| --- | --- |
+| `--include-files` | Also list every source file in the SBOM |
+| `--image FILE` | Another file you ship, such as the signed binary |
+| `--settings FILE` | Settings file; default `flashwarden.yaml` in the project, see `flashwarden.example.yaml` |
+| `--build-dir DIR` | CubeIDE build folder, if it is not `<project>/<config>` |
+| `--path-map OLD=NEW` | Scan a build made on another machine |
+| `--strict` | Fail (exit 3) on an unknown version, an unclassified file, a component named only from its folder or file name, or missing evidence |
+| `--variant NAME` | Product variant, such as `eu-868`; overrides `variant` in `flashwarden.yaml` |
+| `--build-id ID` | Your build ID, such as the CI run; default is the ELF's GNU build ID, else `sha256:` and the ELF's hash |
+| `--supplier`, `--contact`, `--license` | Override the supplier, contact and your code's licence from the yaml files |
+| `--defaults FILE` | Your defaults file, if not `~/.config/flashwarden/defaults.yaml` |
+| `--no-defaults` | Ignore your defaults file and your library folder for this scan |
+| `--libraries PATH` | A library file, or a folder of them, such as one your team shares; used beside your own (repeatable) |
+
+Exit codes: `0` complete, `1` error, `2` SBOM written but evidence is missing,
+`3` `--strict` check failed (all files are still written; the reasons are in
+`summary.md` and on stderr).
+
+## Firmware check
+
+`flashwarden check` runs everything a firmware change should pass, on one
+STM32CubeIDE project:
+
+1. **Build** with `make` from the makefiles CubeIDE generates in `Release/`
+   (no CubeIDE needed), collecting GCC's warnings and `-fstack-usage` data.
+2. **SBOM**: the same scan as `flashwarden scan`, into `sbom/`.
+3. **SPDX check** of the SBOM with the SPDX 3.0.1 model (offline).
+4. **Licences** of third-party components in the image against your deny and
+   review lists.
+5. **Code checks on the files the build compiled**, by default only your own
+   (vendor code such as HAL, CMSIS and FreeRTOS is left out):
+   cppcheck (optionally its MISRA C:2012 addon), clang-tidy, a cognitive
+   complexity limit per function and the largest stack frames.
+
+```fish
+cd ~/firmware/f3-app                              # the folder with .cproject
+flashwarden check --cubeide . --config Release    # build and check
+flashwarden check --cubeide . --no-build          # check what CubeIDE just built
+```
+
+It writes `flashwarden-check/` (`-o` changes it): `report.md`, `report.json`,
+`findings.sarif` (for GitHub code scanning or an IDE), `build.log`,
+`compile_commands.json` and `sbom/`. Exit codes: `0` passed, `4` failed (the
+reasons are at the top of `report.md`), `1` error.
+
+Tools: `make` and `arm-none-eabi-gcc` (with newlib) to build; `cppcheck`,
+`clang-tidy` and spdx-python-model for the checks. A missing check tool is
+skipped with a note; `--require-tools` fails instead (CI does this). On Arch:
+`sudo pacman -S make arm-none-eabi-gcc arm-none-eabi-newlib cppcheck clang`.
+
+**What fails** is set in `flashwarden-check.yaml` next to `.cproject`; every
+key is in [`flashwarden-check.example.yaml`](flashwarden-check.example.yaml).
+By default a failed build, an incomplete SBOM, an SBOM the SPDX model rejects,
+a denied licence and new cppcheck errors fail the check; everything else is
+reported. **Existing findings** need not block you: run once with
+`--write-baseline flashwarden-baseline.json`, commit the file and set
+`baseline: flashwarden-baseline.json`; from then on only new findings count
+(matched by tool, rule, file and message, not line numbers).
+
+**MISRA**: `cppcheck: {misra: true}` runs cppcheck's MISRA C:2012 addon. The
+rule texts are MISRA's copyright, so findings show only rule numbers unless
+you point `misra_rules` at a rule texts file you have a licence for. This is a
+helper, not a compliance claim.
+
+**GCC from CubeIDE vs CI**: CubeIDE adds `-fcyclomatic-complexity`, which only
+ST's GCC knows; the check drops it for other compilers. Use the same GCC
+release in CI as in CubeIDE: `arm-none-eabi-gcc --version` in CubeIDE's
+toolchain folder, or the toolchain entry in `.cproject`, shows which.
+
+### Commit the generated makefiles
+
+CI builds from the makefiles CubeIDE generates, so they go into git. Build the
+Release configuration in CubeIDE once, then add the lines in
+[`examples/firmware-repo/gitignore-cubeide`](examples/firmware-repo/gitignore-cubeide)
+to your `.gitignore` (they keep `Release/makefile`, `objects.list` and the
+`.mk` files and ignore the build outputs) and commit them. Build again in
+CubeIDE and commit whenever you change build settings or add source folders.
+
+The makefiles hold absolute paths from your machine, such as the linker
+script in your workspace. The check maps them to the checkout by itself when
+the file is found under the project (the note in `report.md` says what it
+mapped); otherwise give `--path-map /home/you/STM32CubeIDE/workspace/f3=.`.
+The makefiles are put back as they were after the run.
+
+### In GitHub Actions
+
+This repository is also a GitHub Action. Copy
+[`examples/firmware-repo/.github/workflows/firmware-check.yml`](examples/firmware-repo/.github/workflows/firmware-check.yml)
+into your firmware repository and pin it to a release commit. The action
+installs the Arm toolchain (`arm-toolchain`, default `14.3.Rel1`, through
+carlosperate/arm-none-eabi-gcc-action, or `apt` for Ubuntu's GCC 13), make,
+cppcheck, clang-tidy and Flashwarden, runs the check, puts `report.md` in the
+job summary, adds findings as annotations on the changed lines and uploads the
+reports and the SBOM as the `flashwarden-check` artifact. `evidence.json` is
+left out of the artifact (it lists your files and hashes) unless
+`upload-evidence: "true"`. With `sarif: "true"` findings also go to code
+scanning. Inputs: `project`, `config`, `policy`, `path-map`, `baseline`,
+`build-id`, `arm-toolchain`, `output`, `artifact-name`, `upload-evidence`,
+`sarif`, `fail`; outputs: `result`, `exit-code`, `sbom`, `report`.
+
+### Git and SHA-256 repositories
+
+The SBOM records the commit from `git rev-parse HEAD` in full, so SHA-1 (40
+characters) and SHA-256 repositories (`git init --object-format=sha256`, 64
+characters) both work; the version comes from `git describe --tags --always`.
+In CI, check out with `fetch-depth: 0` so tags are there.
+
+### From Python
+
+For scripts, or a GUI later, `flashwarden.api` runs the same code and returns
+plain dicts:
+
+```python
+from flashwarden import api
+report = api.check("path/to/project", output="check-out")   # report.json content
+print(report["passed"], [s["name"] + ": " + s["status"] for s in report["steps"]])
+sbom = api.scan(cubeide="path/to/project", config="Release", output="out")
+print(sbom["code"], sbom["results"][0]["components"])          # scan.json content
+```
+
+`flashwarden scan` now also writes `scan.json` (format `flashwarden-scan/1`):
+the components with versions, licences and where each came from.
+
+## Your defaults and your library list
+
+Most projects need no `flashwarden.yaml`. Details that are the same in every
+project live in your config folder, `~/.config/flashwarden/` (or
+`$XDG_CONFIG_HOME/flashwarden/`), and every scan uses them.
+
+**`defaults.yaml`**: see `defaults.example.yaml`.
+
+```yaml
+supplier: Example Drives GmbH
+contact: firmware@example.com
+license: LicenseRef-Proprietary        # licence of your own code
+copyright_holders: [Example Drives]    # names that mean "ours"
+# libraries: [~/team-sbom/libraries]   # library lists to use; default: ./libraries
+```
+
+A project's `flashwarden.yaml` overrides `supplier`, `contact` and `license`, and
+`--supplier`, `--contact` and `--license` override both. `copyright_holders`
+from both files count. `summary.md` says where each value came from.
+
+**Library list**: libraries you copy into projects, described once. Each file
+in `~/.config/flashwarden/libraries/` describes one library (see
+`library.example.yaml`); a file can also hold several under `libraries:`. A
+scan recognises a library in any project:
+
+- by **folder name**: a folder, anywhere in the project, whose name is in its
+  `folders` (default: its name). Case does not matter. Inside a folder that
+  holds several, the nearest one counts.
+- by **file hashes**: at least two of its compiled files (one, for a one-file
+  library) have a recorded SHA-256, and they make up at least half the compiled
+  files under their folder. This finds a copy whose folder was renamed or whose
+  files were moved.
+
+The component then takes the list's name, version, supplier, licence, PURL,
+CPE, `source` and `copied_on`, with evidence level `declared`. Files that differ
+from the recorded hashes are counted in a note (local changes, or another
+version). A folder found by name whose files match none of the recorded hashes
+is a warning. A library the project's own `vendored` entries name (by name or
+by path) is left to them: the project wins. `summary.md` lists which libraries
+were found, where, how and whether they were used.
+
+To record a library's hashes, from its folder in a project or from a scan:
+
+```fish
+flashwarden library c_lib --folder ~/work/Application/Middlewares/Third_Party/c_lib \
+    --source https://git.example.com/c_lib --copied-on 2021-03 --license LicenseRef-Proprietary
+flashwarden library ntc_lib --evidence out/evidence.json   # the files of component ntc_lib
+```
+
+This writes `~/.config/flashwarden/libraries/c_lib.yaml` (`-o` for another file).
+Running it again on another project's copy adds that copy's hashes and keeps
+the details; `--replace` starts the hashes over. With `--evidence`, only files
+the build compiled are recorded and the folder name defaults to the library's
+name; add `--folder-name ctr_lib` for others.
+
+A team can keep a shared library folder in git and point to it with
+`libraries:` in `defaults.yaml` or `--libraries PATH`. Two libraries of the same
+name in the lists in use are an error.
+
+## Settings file
+
+See `flashwarden.example.yaml`. Everything in `defaults.yaml` can be set here for
+one project, as can `license`, the licence of your own code. Besides your own components, overrides and extra
+images, it can hold:
+
+- **`vendored`**: third-party trees by path, with name, version, supplier,
+  licence, PURL and CPE. A file under a listed path belongs to that component,
+  even under a broader first-party path. A library recognised deeper inside it
+  (Mbed TLS bundled in a vendor SDK, say) is still reported on its own. Where
+  you leave the version out, it is read from the tree's files or git, then
+  inferred from upstream fingerprints (see below). A path that does not exist,
+  or that no compiled file falls under, is a warning.
+
+  For a library copied in with no version, give `source` (the upstream address
+  or where you got it) and `copied_on` (`"2021"`, `"2021-03"` or `"2021-03-04"`,
+  in quotes) instead. The SBOM records where it came from, and the component is
+  listed under "Check by hand for known vulnerabilities", since no CVE database
+  can be matched to it without a version. `--strict` accepts such a component.
+- **`opaque`**: binaries the build cannot show, such as a radio stack or a
+  bootloader flashed on its own: name, version, supplier, SHA-256 (or `file`,
+  hashed for you), `source` (text or URL), licence, `support_end` and `shipped`
+  (`in-image` or `separately`). With `file`, the declared SHA-256 is checked
+  against it; a mismatch counts as missing evidence. When `file` is a library
+  the linker used, the entry describes that library instead of adding a second
+  one.
+- **`variant`**: the product variant.
+- **`copyright_holders`**: names in copyright lines that mean the code is yours
+  (your company, your own name). A folder of your code whose copyright lines name
+  anyone else is a warning.
+
+## Evidence levels
+
+Every component carries one, in the SBOM, `summary.md` and `evidence.json`:
+
+| Level | Meaning |
+| --- | --- |
+| `observed` | Name and version read by the tool: the library's own files, build metadata, git, the ELF, or the CubeMX `.ioc` |
+| `declared` | Name or version taken from `flashwarden.yaml` or your library list |
+| `package` | Version is that of the firmware package or generator the `.ioc` names (STM32Cube FW package, STM32CubeMX), not read from the component's own files |
+| `inferred` | Version worked out by comparing the files with upstream history; confirm it and set it in `flashwarden.yaml` |
+| `partial` | Version unknown, or named only from its folder or file name |
+| `none` | Unclassified files |
+
+`--strict` fails on `partial` and `none`, and on missing evidence. Before
+0.3.4, versions from the `.ioc` were reported as `observed`; they are now
+`package`.
+
+## How the new fields appear in SPDX 3.0.1
+
+| Field | SPDX |
+| --- | --- |
+| Opaque SHA-256 | `verifiedUsing` Hash on the package |
+| Opaque source | `software_downloadLocation` if it is a URL, else `software_sourceInfo` |
+| Opaque licence, vendored licence | `hasDeclaredLicense` relationship |
+| Support end date | `validUntilTime` (end of that day, UTC), plus an annotation `end of support: DATE`. SPDX has no field for end of support; `validUntilTime` means "when its use must be reassessed", the closest fit |
+| Shipped separately | `hasPrerequisite` from the firmware, instead of `contains` |
+| Where a copy came from (`source`, `copied_on`) | `software_downloadLocation` if `source` is a URL, else `software_sourceInfo`; `software_sourceInfo` also says "copied on DATE"; plus an annotation `origin: …` |
+| CVE check by hand | Annotation `CVE check: by hand. …` on a third-party component with no version, saying why and what to look at. An inferred version gets `CVE check: automatic, against an inferred version; confirm the version first` |
+| Evidence level | Annotation `evidence level: LEVEL; name from: …; version from: …`. SPDX has no field for this |
+| Build ID | `build_buildId` on the `build_Build` element, whose `hasOutput` files carry the image hashes; also an annotation on the firmware with the ELF's SHA-256 |
+| Variant | Build parameter `variant`, an annotation `variant: NAME` on the firmware, and the document name. SPDX has no variant field |
+
+## Licences
+
+A component's declared licence is built from the files that reach the image:
+
+- a source file counts when the linker map shows bytes of it in the image;
+- a header counts when a source file that reaches the image includes it;
+- without a linker map, every file counts, since nothing is known to be left out;
+- if nothing of a component is in the image, all its files count.
+
+Licences are read from SPDX lines and from licence texts (LGPL and GPL with
+their version and "or later", BSD 2-, 3- and 4-clause, MIT, Apache-2.0, Zlib).
+When a component's files state none, the known licence of that package is
+recorded as the concluded licence: Apache-2.0 for CMSIS Core, Device, DSP and
+the CMSIS-RTOS wrapper, LGPL-3.0-or-later for libopencm3, BSD-3-Clause for
+FreeModbus, GPL-3.0-or-later for GCC, and GPL-3.0-or-later with the GCC runtime
+exception for libgcc and libstdc++. newlib has several BSD-style licences and
+gets a note instead. The "Licence from" column in `summary.md`, the annotation
+`licence from: …` in the SBOM and `license_from` in `evidence.json` say which:
+`flashwarden.yaml`, `files`, `LICENSE file`, `known package` or `not stated`.
+Copyright lines go into `software_copyrightText` for third-party components.
+
+A licence found only in files left out of the image is not in the declared
+licence. It is listed as a warning in `summary.md`, with up to three file names,
+and as an annotation in the SBOM without file names.
+
+## Configuration templates
+
+Some libraries ship a configuration header that you copy into your own code and
+edit: `FreeRTOSConfig.h`, `lwipopts.h`, `ffconf.h`, `tusb_config.h`,
+`mbedtls_config.h` and `lv_conf.h`. When such a file still carries the
+library's header (Amazon's for FreeRTOS, for example), it is classed
+"FreeRTOS configuration template, holds your settings". It stays in your
+component, but its licence and copyright lines are the library's: they do not
+set your code's licence and do not trigger the "someone else's copyright"
+warning. `summary.md` lists these files under the folder table. A file of that
+name that you wrote yourself, without the library's header, is plain code of
+yours.
+
+If your own files state no licence, `summary.md` says so and suggests setting
+one with an override (`LicenseRef-Proprietary` for closed code, for example).
+
+## Versions inferred from upstream history
+
+libopencm3 and FreeModbus carry no version in their files. When one of them is
+found with no version, its files are compared with fingerprints of the upstream
+git history, bundled with Flashwarden, so this works offline:
+
+- FreeModbus from https://github.com/cwalter-at/freemodbus (its history starts
+  at the 1.6.0 import; release 1.6.0);
+- libopencm3 from https://github.com/libopencm3/libopencm3 (one release tag,
+  v0.8.0; later code is placed by commit).
+
+Each file is compared twice: as text (line endings and trailing spaces
+ignored) and as code (comments, `#include` lines and all spaces ignored, so
+moved include paths and reformatting still match). The tool finds the stretch
+of upstream history that the most files match. When at least 3 files and 80% of
+the comparable ones match there, and a release falls in that stretch, that
+release becomes the version, with evidence level `inferred`, a warning to
+confirm it, and the PURL set to that tag. When the copy matches only commits
+after the last release, the commit range is given instead and the version
+stays unknown. With no confident match, the component goes to "Check by hand".
+Files that differ from that upstream state are counted in a note, as likely
+local changes.
+
+To add a library, or to refresh the bundled data, clone the official
+repositories and build your own file:
+
+```sh
+git clone --bare https://github.com/libopencm3/libopencm3 libopencm3.git
+flashwarden fingerprints --repo libopencm3=libopencm3.git \
+    --url libopencm3=https://github.com/libopencm3/libopencm3 -o mine.json.gz
+flashwarden scan --cubeide . --fingerprints mine.json.gz -o out/
+```
+
+The key (`libopencm3`) is the library's key in the SBOM, or the component's
+name. `--no-fingerprints` turns the comparison off.
+
+## Check by hand
+
+`summary.md` has a section "Check by hand for known vulnerabilities" listing
+every third-party component with no version, with what is known: where it was
+copied from and when, the upstream commits its files match, or that nothing is
+recorded. `evidence.json` has `cve_check` (`automatic`, `by hand`, or none for
+your own code) and `origin` for each component.
+
+## STM32 versions from the .ioc
+
+Projects that use only LL drivers have no HAL version macro. When the HAL/LL
+driver or CMSIS Device files give no version, the version of the firmware
+package in the `.ioc` (`ProjectManager.FirmwarePackage`, such as
+`STM32Cube FW_F3 V1.11.5`) is used, with the PURL
+`pkg:github/STMicroelectronics/STM32CubeF3@v1.11.5`. This is the package's
+version, not the driver's own number. `version from: ioc` in the SBOM,
+`version_from: ioc` in `evidence.json` and the evidence level `package` say so.
+A version read from the files always wins, and a package of another family is
+ignored.
+
+The CMSIS-RTOS2 (and CMSIS-RTOS) wrapper for FreeRTOS ships in the same
+package, inside FreeRTOS's folder, and its files carry no version. When it sits
+there (FreeRTOS's `tasks.c` or `include/task.h` beside its folder), it takes the
+package version the same way, with the PURL
+`pkg:github/STMicroelectronics/STM32CubeF3@v1.12.0` and a `descendantOf`
+relationship to CMSIS-FreeRTOS. Arm's own version of the files is still not
+known; a note says so, and whether the `.ioc` enables FreeRTOS. A wrapper
+elsewhere keeps no version.
+
+## What is detected
+
+By folder and marker files: STM32 HAL/LL, CMSIS Core and Device, OpenBLT,
+MCUboot and ST's fork, FreeRTOS-Kernel, the CMSIS-RTOS2 wrapper for FreeRTOS,
+ThreadX, TinyUSB, FatFs, uIP, lwIP, Mbed TLS, FreeModbus, libopencm3, ST USB
+libraries, Zephyr and its modules (with the CPE and PURL they declare), and
+folders under `third_party/`.
+
+By what the files say, wherever they sit (even inside your own folders):
+libopencm3, FreeModbus, lwIP, Mbed TLS, TinyUSB, FatFs, SEGGER RTT and
+SystemView, CMSIS-DSP, nanopb, cJSON, littlefs and mpaland printf. A library
+that fills a folder takes the folder; one mixed in with other files is taken
+file by file, with a warning to declare its folder under `vendored`. ST's
+generated files without USER CODE sections (startup, system, syscalls, sysmem)
+become "STM32CubeMX generated files", with the CubeMX version from the `.ioc`.
+
+From the link: GCC as a build tool, libgcc, newlib (libc, libm, libnosys,
+rdimon), libstdc++, CMSIS-DSP prebuilt libraries, other prebuilt libraries,
+toolchain startup objects, and object files linked with no source (each its own
+component, with a warning to declare it under `opaque`).
+
+`summary.md` lists your own code by folder, with files, bytes linked, licences
+and copyright lines, so a library copied into your tree stands out. A folder of
+your code is a warning when it carries a GPL licence or someone else's copyright
+lines, or sits under `Drivers/`, `Middlewares/` or `third_party/` without being a
+library Flashwarden knows.
+
+## Limits
+
+- Recognising a library by its files needs its licence header or name in the
+  first part of the file. A library with no header, renamed throughout, is
+  still counted as your code; the "Your code by folder" table is there to catch
+  it.
+- libopencm3, FreeModbus and the CMSIS-RTOS wrapper carry no version in their
+  files. libopencm3 and FreeModbus versions are inferred from upstream history
+  when the files match well enough; the CMSIS-RTOS wrapper takes the STM32Cube
+  package version from the `.ioc` (see above). Otherwise the version stays
+  unknown unless you set it in `flashwarden.yaml` or your library list.
+- The library list trusts what you wrote in it. Recognition by folder name alone
+  takes any folder of that name; give the library a distinctive folder name, or
+  record its hashes so a different copy shows up as a warning.
+- Upstream fingerprints cover only FreeModbus and libopencm3, and only their
+  history as published in their official repositories (FreeModbus from 1.6.0
+  on; libopencm3 has a single release tag). Other libraries are compared only
+  if you build fingerprints for them. A copy heavily edited or reorganised file
+  by file may match nothing; it then goes to "Check by hand".
+- An inferred version is a best match, not proof. Confirm it before relying on
+  it for CVE matching.
+- Opaque components are taken on your word. Only the SHA-256 of `file` is
+  checked, when you give one.
+- An evidence level says where a version came from, not that the files match
+  that release.
+- MCUboot copied into a project usually carries no version. It is reported as
+  unknown; set it in `flashwarden.yaml` or use a git submodule.
+- A licence is recorded only when the file or the library's LICENSE says so in a
+  form the tool recognises. This is not a licence audit.
+- A `.ioc` version says which package the project was generated with. Drivers
+  updated by hand afterwards are not noticed.
+- **Zephyr scanning has not been run on a real Zephyr build**, only on a
+  stand-in with the same layout.
+- Dependencies come from direct `#include` lines.
+- Libraries built from source have no package hash.
+- Each image is scanned on its own; there is no combined product SBOM yet.
+- C++, CubeIDE CMake projects, IAR, link-time optimisation and prebuilt library
+  contents are not handled.
+
+## Coming from MCUSBOM
+
+0.3.5 renamed the tool; nothing else changed. The command is `flashwarden`
+(`flashwarden scan`, `flashwarden library`, `flashwarden fingerprints`), the
+Python package is `flashwarden` and the default output folder is
+`flashwarden-out`. The old names are still read for now:
+
+| New | Old, still read | When the old one is used |
+| --- | --- | --- |
+| `flashwarden.yaml` in the project | `mcusbom.yaml` | Only when there is no `flashwarden.yaml`. With both, `flashwarden.yaml` wins and `summary.md` warns that `mcusbom.yaml` is ignored |
+| `~/.config/flashwarden/` (defaults and libraries) | `~/.config/mcusbom/` | Only while `~/.config/flashwarden/` does not exist. `flashwarden library` then writes there too |
+| Fingerprint files `flashwarden-fingerprints/1` | `mcusbom-fingerprints/1` | Always |
+
+Each time an old file or folder is used, `summary.md` says so under Warnings.
+`evidence.json` and library files have not changed. To move over:
+
+```fish
+pipx uninstall mcusbom
+pipx install git+https://github.com/RajasJoshi/flashwarden@v0.3.6
+mv ~/.config/mcusbom ~/.config/flashwarden    # if you made one
+mv mcusbom.yaml flashwarden.yaml               # in each project that has one
+```
+
+## Contributing and security
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+Please report security problems in Flashwarden privately, as
+[SECURITY.md](SECURITY.md) says.
+
+## Test
+
+```sh
+pip install -e '.[test]'    # in a virtual environment
+pytest                      # end-to-end tests need arm-none-eabi-gcc (one also -ar);
+                            # check tests also make, cppcheck and clang-tidy
+packaging/deb/build-deb.sh dist/*.whl spdx_python_model-0.0.6-py3-none-any.whl dist/
+packaging/arch/build-arch.sh dist/flashwarden-*.tar.gz dist/   # needs docker
+python tools/check_spdx.py out/firmware.spdx.json   # needs spdx-python-model
+spdx3-validate --json out/firmware.spdx.json        # full validation, needs spdx.org
+```
+
+Licence: Apache-2.0.

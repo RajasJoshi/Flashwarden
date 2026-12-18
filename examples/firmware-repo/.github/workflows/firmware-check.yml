@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Firmware SBOM and code quality check for an STM32CubeIDE project.
+# Copy to .github/workflows/ in the firmware repository. It builds the project
+# from the generated makefiles committed in Release/ (see README), writes the
+# SPDX 3.0.1 SBOM, checks it and runs cppcheck, clang-tidy, compiler warnings
+# and stack usage on your own code. Reports go to the job summary and the
+# "flashwarden-check" artifact; flashwarden-check.yaml decides what fails.
+name: Firmware check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: SBOM and code quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write   # only needed with sarif: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0         # tags, so the SBOM version comes from git describe
+          submodules: recursive  # if libraries come in as submodules
+      # Pin to the commit of the release you use: replace the SHA with the one
+      # `git rev-parse v0.3.6` prints in your flashwarden clone.
+      - uses: RajasJoshi/flashwarden@FLASHWARDEN_COMMIT_SHA # v0.3.6
+        with:
+          project: .                 # folder with .cproject
+          config: Release
+          arm-toolchain: 14.3.Rel1   # match the GCC your CubeIDE uses, or "apt"
+          sarif: "true"              # findings in the Security tab (public repos, or GHAS)
