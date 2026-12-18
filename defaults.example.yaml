@@ -1,0 +1,10 @@
+# Copy to ~/.config/flashwarden/defaults.yaml (or $XDG_CONFIG_HOME/flashwarden/defaults.yaml).
+# Used by every scan. A project's flashwarden.yaml, then --supplier, --contact and
+# --license on the command line, override these.
+supplier: Example Drives GmbH
+contact: firmware@example.com          # email or web address of the SBOM creator
+license: LicenseRef-Proprietary        # SPDX licence of your own code
+# copyright_holders: [Example Drives, A. Person]   # names in copyright lines that mean "ours"
+# libraries:                           # library lists to use, files or folders; paths are
+#   - libraries                        # relative to this file. Default: the libraries folder
+#   - ~/team-sbom/libraries            # beside this file, if it exists

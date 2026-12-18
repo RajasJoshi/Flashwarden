@@ -1,0 +1,55 @@
+name: Bug report
+description: A scan fails, crashes or reports something wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please leave out anything that is not yours to share:
+        `evidence.json` lists every source file of your firmware, and summary.md
+        names your folders. Paste only the lines that show the problem.
+
+        Found a security problem in Flashwarden itself? Please don't open an issue;
+        see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Flashwarden version
+      description: Output of `flashwarden --version`
+      placeholder: "0.3.6"
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Build system
+      options:
+        - STM32CubeIDE managed build
+        - Zephyr
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and Python version
+      placeholder: "Arch Linux, Python 3.13"
+  - type: textarea
+    id: command
+    attributes:
+      label: Command you ran
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+      description: Include the error, or the summary.md lines that are wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: libraries
+    attributes:
+      label: Libraries involved
+      description: For a wrong or missing component, which library and version it is, and where it came from.

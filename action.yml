@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: Apache-2.0
+# Flashwarden firmware check as a GitHub Action: builds an STM32CubeIDE project
+# from its committed generated makefiles, writes the SPDX 3.0.1 SBOM, checks it
+# and runs the code checks on the files the build compiled. See README.md,
+# "Firmware check in CI".
+name: Flashwarden firmware check
+description: Build an STM32CubeIDE project, write its SPDX 3.0.1 SBOM and run code quality checks
+author: Rajas Joshi
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  project:
+    description: Folder with the project's .cproject, relative to the workspace
+    default: "."
+  config:
+    description: CubeIDE build configuration (default from flashwarden-check.yaml, else the first one)
+    default: ""
+  policy:
+    description: flashwarden-check.yaml to use (default the one next to .cproject, if any)
+    default: ""
+  path-map:
+    description: OLD=NEW lines for absolute paths in the generated makefiles (usually not needed; they are guessed)
+    default: ""
+  baseline:
+    description: Baseline file of accepted findings (default from the policy)
+    default: ""
+  arm-toolchain:
+    description: Arm GNU toolchain release for carlosperate/arm-none-eabi-gcc-action, or "apt" for Ubuntu's package
+    default: "14.3.Rel1"
+  build-id:
+    description: Build ID for the SBOM (default the ELF's SHA-256; the commit from git rev-parse is always recorded in full, SHA-1 or SHA-256)
+    default: ""
+  output:
+    description: Folder for the reports and the SBOM
+    default: flashwarden-check
+  artifact-name:
+    description: Name of the uploaded artifact; empty to upload nothing
+    default: flashwarden-check
+  upload-evidence:
+    description: Also upload evidence.json (file lists and hashes of your build); off by default
+    default: "false"
+  sarif:
+    description: Upload findings.sarif to GitHub code scanning (needs security-events write)
+    default: "false"
+  fail:
+    description: Fail the job when the check fails
+    default: "true"
+  python-version:
+    default: "3.13"
+    description: Python used to run Flashwarden
+
+outputs:
+  result:
+    description: passed, failed or error
+    value: ${{ steps.check.outputs.result }}
+  exit-code:
+    description: 0 passed, 4 failed, 1 error
+    value: ${{ steps.check.outputs.exit-code }}
+  sbom:
+    description: Path of firmware.spdx.json
+    value: ${{ steps.check.outputs.sbom }}
+  report:
+    description: Path of report.json
+    value: ${{ steps.check.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Install the Arm GNU toolchain
+      if: inputs.arm-toolchain != 'apt'
+      uses: carlosperate/arm-none-eabi-gcc-action@510830b176bac0a840d261f863842d4bd5b79689 # v1.15.0
+      with:
+        release: ${{ inputs.arm-toolchain }}
+    - name: Install make, cppcheck and clang-tidy
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.arm-toolchain }}
+      run: |
+        packages=(make cppcheck clang-tidy)
+        if [ "$TOOLCHAIN" = apt ]; then
+          packages+=(gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi)
+        fi
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
+    - name: Install Flashwarden
+      shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/flashwarden-venv"
+        "$RUNNER_TEMP/flashwarden-venv/bin/pip" install -q "${GITHUB_ACTION_PATH}[check]"
+    - name: Run the check
+      id: check
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        PROJECT: ${{ inputs.project }}
+        CONFIG: ${{ inputs.config }}
+        POLICY: ${{ inputs.policy }}
+        PATH_MAP: ${{ inputs.path-map }}
+        BASELINE: ${{ inputs.baseline }}
+        OUTPUT: ${{ inputs.output }}
+        BUILD_ID: ${{ inputs.build-id }}
+        UPLOAD_EVIDENCE: ${{ inputs.upload-evidence }}
+      run: |
+        args=(check --cubeide "$PROJECT" -o "$OUTPUT" --require-tools --github -q)
+        [ -n "$BUILD_ID" ] && args+=(--build-id "$BUILD_ID")
+        [ -n "$CONFIG" ] && args+=(--config "$CONFIG")
+        [ -n "$POLICY" ] && args+=(--policy "$POLICY")
+        [ -n "$BASELINE" ] && args+=(--baseline "$BASELINE")
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--path-map "$line")
+        done <<< "$PATH_MAP"
+        set +e
+        "$RUNNER_TEMP/flashwarden-venv/bin/flashwarden" "${args[@]}" > "$RUNNER_TEMP/flashwarden-check.log"
+        code=$?
+        set -e
+        grep '^::' "$RUNNER_TEMP/flashwarden-check.log" || true
+        case $code in 0) result=passed ;; 4) result=failed ;; *) result=error ;; esac
+        {
+          echo "exit-code=$code"
+          echo "result=$result"
+          echo "sbom=$OUTPUT/sbom/firmware.spdx.json"
+          echo "report=$OUTPUT/report.json"
+        } >> "$GITHUB_OUTPUT"
+        if [ -f "$OUTPUT/report.md" ]; then
+          cat "$OUTPUT/report.md" >> "$GITHUB_STEP_SUMMARY"
+        else
+          grep -v '^::' "$RUNNER_TEMP/flashwarden-check.log" | tail -n 40
+          echo "Flashwarden check: error, see the log" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        # evidence.json lists your build's files and hashes: kept out of the
+        # artifact unless upload-evidence is true
+        mkdir -p "$RUNNER_TEMP/flashwarden-upload"
+        if [ -d "$OUTPUT" ]; then
+          cp -R "$OUTPUT/." "$RUNNER_TEMP/flashwarden-upload/"
+          rm -rf "$RUNNER_TEMP/flashwarden-upload/work"
+          if [ "$UPLOAD_EVIDENCE" != true ]; then
+            rm -f "$RUNNER_TEMP/flashwarden-upload/sbom/evidence.json"
+          fi
+        fi
+    - name: Upload the reports and the SBOM
+      if: always() && inputs.artifact-name != ''
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ runner.temp }}/flashwarden-upload/
+        if-no-files-found: warn
+    - name: Upload findings to code scanning
+      if: always() && inputs.sarif == 'true' && steps.check.outputs.result != 'error'
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ inputs.output }}/findings.sarif
+        category: flashwarden
+    - name: Fail when the check failed
+      if: inputs.fail == 'true' && steps.check.outputs.exit-code != '0'
+      shell: bash
+      env:
+        RESULT: ${{ steps.check.outputs.result }}
+      run: |
+        echo "::error::Flashwarden check $RESULT; see the job summary and the artifact"
+        exit 1

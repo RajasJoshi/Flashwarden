@@ -1,0 +1,16 @@
+# Add to the firmware repository's .gitignore: keep CubeIDE's generated
+# makefiles under Release/ in git so CI can build without CubeIDE, but not the
+# build outputs. Regenerate and commit them when you change build settings in
+# CubeIDE (Project > Build). Debug/ stays ignored.
+/Debug/
+/Release/**
+!/Release/
+!/Release/**/
+!/Release/makefile
+!/Release/objects.list
+!/Release/*.mk
+!/Release/**/*.mk
+
+# Flashwarden output folders
+/flashwarden-check/
+/flashwarden-out/

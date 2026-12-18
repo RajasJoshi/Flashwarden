@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: Apache-2.0
+# flashwarden-check.yaml: what `flashwarden check` runs and what fails it.
+# Put it next to the project's .cproject; every key is optional and the values
+# below are the defaults. Paths are relative to this file.
+
+config: Release              # CubeIDE build configuration (default: the first one found)
+
+build:
+  run: true                  # false: check the build that is already there
+  jobs: null                 # parallel jobs; null: number of CPUs
+  path_map: []               # OLD=NEW for absolute paths in the generated makefiles,
+                             # e.g. "/home/rajas/STM32CubeIDE/workspace=/home/runner/work/fw"
+                             # (CI usually passes this with --path-map instead)
+
+scope: first-party           # code checks on your code only; "all" adds vendor code
+exclude: []                  # glob patterns never checked, e.g. ["Core/Src/syscalls.c"]
+baseline: null               # e.g. flashwarden-baseline.json: only findings not in it count
+
+sbom:
+  strict: false              # run the scan with --strict
+  settings: null             # flashwarden.yaml to use (default: the project's own)
+  variant: null              # product variant for the SBOM
+
+cppcheck:
+  enabled: true
+  misra: false               # run cppcheck's MISRA C:2012 addon
+  misra_rules: null          # MISRA rule texts file you own (cppcheck --rule-texts); without
+                             # it findings show only the rule number
+  suppressions: null         # cppcheck suppressions file
+  args: []                   # extra cppcheck arguments
+
+clang_tidy:
+  enabled: true              # a .clang-tidy in the project replaces Flashwarden's checks
+  complexity: 25             # cognitive complexity threshold per function
+  args: []
+
+stack:
+  warn_bytes: 512            # report function frames larger than this
+
+licences:                    # SPDX patterns for components linked into the image
+  deny: []                   # e.g. ["GPL-*", "AGPL-*"]: fails the check
+  review: []                 # e.g. ["LGPL-*"]: reported for a person to look at
+
+fail_on:
+  compiler_warnings: null    # most new GCC warnings allowed; null: never fail
+  cppcheck: error            # lowest severity that fails: error, warning, style, none
+  misra: false
+  clang_tidy: false
+  complexity: false
+  stack_bytes: null          # a frame larger than this fails; null: never
+  unbounded_stack: false     # a variable-size frame (alloca, VLA) fails
+  sbom_incomplete: true      # missing evidence: no map, no ELF, missing files
+  sbom_strict: false         # what scan --strict refuses (unknown versions, ...)
+  spdx_invalid: true
+  denied_licence: true
+  unknown_licence: false

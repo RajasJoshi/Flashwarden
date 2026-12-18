@@ -1,0 +1,10 @@
+# Flashwarden settings for the demo project (see flashwarden.example.yaml).
+supplier: Flashwarden demo
+contact: https://github.com/RajasJoshi/flashwarden
+license: Apache-2.0
+vendored:
+  - path: third_party/ringbuf
+    name: ringbuf
+    version: 1.2.0
+    supplier: Ringbuf Authors
+    license: MIT

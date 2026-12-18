@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the Arm GNU toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+            make cppcheck clang-tidy
+      - name: Install Flashwarden with its test tools
+        run: python -m pip install ".[test]"
+      - name: Make sure no test is skipped
+        run: |
+          arm-none-eabi-gcc --version
+          cppcheck --version
+          clang-tidy --version
+          python -c "import spdx_python_model"
+      - name: Run the tests (end-to-end scans include the SPDX check in tools/)
+        run: python -m pytest -ra
+      - name: Run the installed command
+        run: flashwarden --version
+
+  package:
+    name: Build and check the package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Install the wheel in a clean environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          "$RUNNER_TEMP/venv/bin/flashwarden" --version
+
+  action:
+    name: Firmware check action on the example project
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the action from this checkout
+        id: check
+        uses: ./
+        with:
+          project: examples/cubeide-f3-demo
+          arm-toolchain: apt
+          artifact-name: example-firmware-check
+      - name: The example passes and its SBOM exists
+        env:
+          RESULT: ${{ steps.check.outputs.result }}
+          SBOM: ${{ steps.check.outputs.sbom }}
+        run: |
+          test "$RESULT" = passed
+          "$RUNNER_TEMP/flashwarden-venv/bin/python" tools/check_spdx.py "$SBOM"

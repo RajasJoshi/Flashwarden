@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Carried inside the .deb and Arch packages for the SPDX check (the
+# distributions do not package it). Keep in step with packaging/arch/PKGBUILD.
+spdx-python-model==0.0.6 \
+    --hash=sha256:dd793ce0176e53af05f9c0d8624196f38da45bc263ccee5ee532b1812b3113e2

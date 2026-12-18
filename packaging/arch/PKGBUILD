@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Arch Linux package for Flashwarden, built from the release sdist.
+# The release workflow fills in pkgver and the sdist's sha256 and attaches the
+# finished PKGBUILD and .pkg.tar.zst to the GitHub release. To build it
+# yourself: put this PKGBUILD in an empty folder and run `makepkg -si`.
+pkgname=flashwarden
+pkgver=0.3.6
+pkgrel=1
+_spdxver=0.0.6
+pkgdesc="Firmware SBOM and code checks for microcontrollers (SPDX 3.0.1 from STM32CubeIDE and Zephyr builds)"
+arch=(any)
+url="https://github.com/RajasJoshi/flashwarden"
+license=(Apache-2.0)
+depends=(python python-yaml)
+makedepends=(python-build python-installer python-setuptools python-wheel)
+checkdepends=(python-pytest)
+optdepends=(
+  'make: flashwarden check builds CubeIDE projects'
+  'arm-none-eabi-gcc: build CubeIDE projects'
+  'arm-none-eabi-newlib: C library for the Arm builds'
+  'arm-none-eabi-binutils: Arm linker and tools'
+  'cppcheck: static analysis and MISRA addon in flashwarden check'
+  'clang: clang-tidy checks and complexity in flashwarden check'
+  'git: commit and version from git in the SBOM'
+)
+# spdx-python-model (pure Python, Apache-2.0) is not in the Arch repositories;
+# it is carried in /usr/lib/flashwarden/vendor for the SPDX check.
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz"
+        "https://files.pythonhosted.org/packages/py3/s/spdx-python-model/spdx_python_model-$_spdxver-py3-none-any.whl")
+noextract=("spdx_python_model-$_spdxver-py3-none-any.whl")
+sha256sums=('SDIST_SHA256'
+            'dd793ce0176e53af05f9c0d8624196f38da45bc263ccee5ee532b1812b3113e2')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  local vendor="$srcdir/vendor"
+  rm -rf "$vendor"
+  python -m zipfile -e "$srcdir/spdx_python_model-$_spdxver-py3-none-any.whl" "$vendor"
+  PYTHONPATH="$PWD:$vendor" python -m pytest -q tests
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  local vendor="$pkgdir/usr/lib/flashwarden/vendor"
+  install -d "$vendor"
+  python -m zipfile -e "$srcdir/spdx_python_model-$_spdxver-py3-none-any.whl" "$vendor"
+  find "$vendor" -type f -exec chmod 0644 {} +
+  find "$vendor" -type d -exec chmod 0755 {} +
+  python -m compileall -q -d /usr/lib/flashwarden/vendor "$vendor"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

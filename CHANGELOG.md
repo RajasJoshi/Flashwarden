@@ -1,0 +1,188 @@
+# Changelog
+
+Versions up to 0.3.4 were released as MCUSBOM.
+
+## 0.3.6 (2026-12-18)
+
+Firmware check: build, SBOM and code quality in one command, locally or in
+GitHub Actions. Packages for Debian/Ubuntu and Arch Linux.
+
+- New `flashwarden check --cubeide DIR`: builds an STM32CubeIDE project from
+  its generated makefiles, writes the SBOM, checks it with the SPDX 3.0.1
+  model, checks third-party licences against deny and review lists, and runs
+  compiler warnings, cppcheck (MISRA C:2012 addon optional), clang-tidy, a
+  cognitive complexity limit and stack frame sizes on the files the build
+  compiled (your own code by default). Writes `report.md`, `report.json`,
+  `findings.sarif`, `build.log`, `compile_commands.json` and `sbom/`; exit 0
+  passed, 4 failed, 1 error. `flashwarden-check.yaml` sets what fails (see
+  `flashwarden-check.example.yaml`); `--write-baseline` and `baseline:` make
+  only new findings count.
+- Absolute paths from the developer's machine in the generated makefiles are
+  mapped to the checkout for the run (guessed, or `--path-map`) and put back
+  afterwards. ST's `-fcyclomatic-complexity` is dropped for other GCCs.
+- The repository is a GitHub Action (`action.yml`): installs the Arm
+  toolchain, make, cppcheck and clang-tidy, runs the check, writes the job
+  summary and annotations, uploads the reports and SBOM (without
+  `evidence.json` unless asked) and can upload SARIF to code scanning. An
+  example workflow and `.gitignore` lines for a firmware repository are in
+  `examples/firmware-repo/`; `examples/cubeide-f3-demo/` is a small CubeIDE
+  project CI checks with the action.
+- `flashwarden scan` also writes `scan.json` (`flashwarden-scan/1`), and
+  `flashwarden.api` offers `scan()` and `check()` returning dicts, for scripts
+  and a later GUI.
+- Releases add `flashwarden_<version>_all.deb` (Debian 12+, Ubuntu 22.04+), an
+  Arch Linux package and its `PKGBUILD`, built from the sdist; both carry
+  spdx-python-model for the SPDX check. New extra `[check]` for pipx installs.
+- Tested with SHA-256 git repositories: the SBOM records the 64-character
+  commit in full.
+
+## 0.3.5 (2026-12-18)
+
+MCUSBOM is now Flashwarden: firmware SBOM and security tooling. Scans give the
+same results; only names change.
+
+- The command, Python package and distribution are `flashwarden`
+  (`pipx install .`, `flashwarden scan`, `flashwarden library`,
+  `flashwarden fingerprints`). The default output folder is `flashwarden-out`.
+- The project settings file is `flashwarden.yaml` (see
+  `flashwarden.example.yaml`) and your config folder is
+  `~/.config/flashwarden/` (or `$XDG_CONFIG_HOME/flashwarden/`).
+- The old names are still read for now: a project's `mcusbom.yaml` when it has
+  no `flashwarden.yaml`, and `~/.config/mcusbom/` (defaults.yaml, libraries/)
+  while `~/.config/flashwarden/` does not exist; `flashwarden library` writes
+  to the old folder in that case too. Each use is a warning in `summary.md`. A
+  project with both files uses `flashwarden.yaml` and warns that `mcusbom.yaml`
+  is ignored. Fingerprint files made by `mcusbom fingerprints` still load; new
+  ones are `flashwarden-fingerprints/1`.
+- The SBOM names the tool `flashwarden 0.3.5`, its document namespace starts
+  `https://spdx.org/spdxdocs/flashwarden-` and the build type is
+  `https://github.com/RajasJoshi/flashwarden/build/<type>`.
+- Set up as a GitHub repository: CI runs the tests (with the Arm toolchain and
+  the SPDX check, so none is skipped) on Python 3.10 to 3.14 and builds the
+  package; a version tag builds the sdist and wheel, signs their build
+  provenance and opens a draft GitHub release with them. Dependabot keeps the
+  pinned actions current. Issue and pull request templates, `SECURITY.md` and
+  `CONTRIBUTING.md` added.
+- README rewritten for a public repository, with install steps from GitHub and
+  a section on moving from MCUSBOM; package metadata (keywords, classifiers,
+  project links) added.
+
+## 0.3.4 (2026-12-17)
+
+Settings that are the same in every project are kept once, so most projects
+need no `mcusbom.yaml`.
+
+- Your defaults: `~/.config/mcusbom/defaults.yaml` (or under
+  `$XDG_CONFIG_HOME`) holds `supplier`, `contact`, `license` (your code's
+  licence) and `copyright_holders` for every scan. A project's `mcusbom.yaml`
+  overrides them, and the new `--supplier`, `--contact` and `--license` options
+  override both. `--defaults FILE` and `--no-defaults` choose another file or
+  none. `summary.md` says where each value came from.
+- `license` is now a setting of `mcusbom.yaml` too: the licence of your own
+  code, with "Licence from" `mcusbom.yaml` or `defaults.yaml`.
+- Your library list: libraries you copy into projects, described once in
+  `~/.config/mcusbom/libraries/` (name, folders, version, supplier, licence,
+  PURL, CPE, source, copied_on and file hashes). A scan recognises them in any
+  project by folder name or by file hashes, with evidence level `declared`. A
+  project's own `vendored` entries win. `--libraries PATH`, or `libraries:` in
+  `defaults.yaml`, adds lists such as one a team shares. `summary.md` has a
+  section "Libraries from your library list".
+- New command `mcusbom library NAME --folder DIR` (or `--evidence
+  evidence.json`) records a library's file hashes and details; run again on
+  another copy, it adds that copy's hashes.
+- The CMSIS-RTOS2 (and CMSIS-RTOS) wrapper for FreeRTOS takes the STM32Cube
+  firmware package version from the `.ioc` when it sits inside FreeRTOS's
+  folder, the way the package ships it. Its PURL is the package's, with
+  `descendantOf` CMSIS-FreeRTOS. It leaves the check-by-hand list.
+- New evidence level `package`: a version from the package or generator the
+  `.ioc` names, not from the component's files. HAL/LL drivers, CMSIS Device and
+  "STM32CubeMX generated files" whose version comes from the `.ioc` were
+  `observed` before and are `package` now.
+- Warnings about a missing supplier, contact or licence point to
+  `defaults.yaml` as well as `mcusbom.yaml`.
+
+## 0.3.3 (2026-12-17)
+
+Fixes from the first scan of a real STM32F3 project on 0.3.2, and where copied
+libraries came from.
+
+- A library's configuration template in your code (`FreeRTOSConfig.h` with
+  Amazon's header, and the same for lwIP, FatFs, TinyUSB, Mbed TLS and LVGL) no
+  longer sets your code's licence or triggers the warning about someone else's
+  copyright lines. It is classed "configuration template, holds your settings"
+  and listed in `summary.md`. When your files then state no licence, a warning
+  suggests setting one.
+- Fixed: every ST template copyright line in a generated file is now left out
+  of the "someone else's copyright" check, not only the first one.
+- Copyright lines in ST-style footers are read cleanly: `(C) COPYRIGHT Melecs
+  *****END OF FILE****` gives "Melecs", an empty one gives nothing. HTML-wrapped
+  ST lines and trailing backslashes are handled too.
+- `vendored` entries take `source` and `copied_on` for a library copied in with
+  no version. The SBOM records them (download location, source info and an
+  `origin` annotation), and `--strict` accepts the component.
+- Third-party components with no version are listed in `summary.md` under
+  "Check by hand for known vulnerabilities", carry a `CVE check: by hand`
+  annotation in the SBOM and `cve_check` in `evidence.json`.
+- New evidence level `inferred`: versions of FreeModbus and libopencm3 copies
+  worked out by comparing their file hashes with upstream git history. The
+  fingerprints are bundled (built from the official repositories), so this
+  works offline. `mcusbom fingerprints` builds your own from a clone;
+  `--fingerprints FILE` adds them and `--no-fingerprints` turns this off.
+
+## 0.3.2 (2026-12-16)
+
+Every component in the build, including libraries copied into your own folders.
+
+- Libraries are recognised by what their files say, not only by their folder:
+  libopencm3, FreeModbus, lwIP, Mbed TLS, TinyUSB, FatFs, SEGGER RTT and
+  SystemView, CMSIS-DSP, nanopb, cJSON, littlefs and mpaland printf. A library
+  whose files fill a folder takes the folder; one mixed in with other files is
+  taken file by file, with a warning.
+- ST's generated files with no USER CODE sections (startup, system, syscalls,
+  sysmem) are a component of their own, "STM32CubeMX generated files", with the
+  CubeMX version from the `.ioc`. `main.c` and other files with USER CODE stay
+  yours.
+- The CMSIS-RTOS2 (and CMSIS-RTOS) wrapper for FreeRTOS is its own component
+  (Arm, Apache-2.0), no longer counted as FreeRTOS.
+- FreeModbus is found by its files wherever it sits; its port layer is noted.
+- Licence texts recognised without an SPDX line: LGPL and GPL (with version and
+  "or later"), BSD 2-, 3- and 4-clause, MIT, Apache-2.0, Zlib.
+- Copyright lines are read and go into `software_copyrightText` for third-party
+  components and into `evidence.json`.
+- Known licences fill a gap when the files state none: CMSIS Device and Core,
+  CMSIS-DSP, the CMSIS-RTOS wrapper (Apache-2.0), libopencm3, FreeModbus, GCC,
+  libgcc and libstdc++. A new "Licence from" column says whether a licence came
+  from mcusbom.yaml, the files, a LICENSE file or the known package licence.
+- GCC is modelled as a build tool, not something in the image. libgcc, newlib
+  (libc, libm, libnosys, rdimon) and libstdc++ are listed with their licences.
+- Every input the linker used is reported: toolchain startup objects (crti.o,
+  crtbegin.o, crt0.o) go with libgcc or newlib, and an object file linked with
+  no source is its own component, with a warning to declare it under `opaque`.
+- `summary.md` has a "Your code by folder" table, and warnings for a folder of
+  your code that carries a GPL licence or someone else's copyright lines, or
+  that sits under `Drivers/`, `Middlewares/` or `third_party/` without being a
+  library MCUSBOM knows.
+- A folder named only from its location whose files all sit in one subfolder
+  (such as `c_lib/ctr_lib/`) is pointed out.
+- New setting `copyright_holders`: names that mark code as yours.
+
+## 0.3.1 (2026-12-16)
+
+Fixes from the first scan of a real STM32CubeIDE project.
+
+- Declared licences count only files that reach the linked image. A header
+  counts when linked code includes it. Licences found only in files left out of
+  the image are reported as a warning instead.
+- STM32 HAL/LL driver and CMSIS Device versions come from the `.ioc` firmware
+  package when their files carry no version macro (LL-only projects). Recorded
+  as `version from: ioc` in the SBOM and in `evidence.json`.
+- A project named "Application" (or ending in "app") no longer gets a component
+  called "Application application"; it is "Application code".
+- `evidence.json` rows carry `version_from` and `version_detail`.
+- Header rows in `evidence.json` now say whether linked code includes them
+  (`linked`), instead of always null.
+
+## 0.3.0 (2026-12-14)
+
+Opaque components, evidence levels and `--strict`, build ID and variant,
+explicit vendored roots.

@@ -1,0 +1,16 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: flashwarden
+Source: https://github.com/RajasJoshi/flashwarden
+
+Files: *
+Copyright: Rajas Joshi
+License: Apache-2.0
+
+Files: usr/lib/flashwarden/vendor/*
+Copyright: The spdx-python-model authors (spdx-python-model @SPDX_VERSION@)
+License: Apache-2.0
+Comment: Generated SPDX 3.0.1 bindings from https://github.com/spdx/spdx-python-model
+
+License: Apache-2.0
+ On Debian systems, the full text of the Apache License 2.0 is in
+ /usr/share/common-licenses/Apache-2.0.
