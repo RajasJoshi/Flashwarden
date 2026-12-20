@@ -9,7 +9,7 @@ from pathlib import Path
 
 import yaml
 
-from . import __version__, cubeide, fingerprints, libraries, scan, spdx3, zephyr
+from . import __version__, compiledb, cubeide, fingerprints, libraries, scan, spdx3, zephyr
 
 
 def _summary(inventory: scan.Inventory, strict: list[str] | None = None) -> str:
@@ -77,7 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
     """The command line, for main() and for running a scan from Python (api.py)."""
     parser = argparse.ArgumentParser(
         prog="flashwarden",
-        description="Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware")
+        description="Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware "
+                    "(STM32CubeIDE, Zephyr, Make and CMake builds)")
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
     s = commands.add_parser("scan", help="scan a built project and write an SBOM")
@@ -86,8 +87,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="STM32CubeIDE project folder (build it first)")
     source.add_argument("--zephyr", type=Path, metavar="BUILD",
                         help="Zephyr build folder (plain or sysbuild)")
+    source.add_argument("--make", type=Path, metavar="DIR",
+                        help="Makefile project folder, built, with compile_commands.json "
+                             "(from bear, or from flashwarden check --make)")
+    source.add_argument("--cmake", type=Path, metavar="BUILD",
+                        help="CMake build folder, built with CMAKE_EXPORT_COMPILE_COMMANDS=ON")
     s.add_argument("--config", help="CubeIDE build configuration, e.g. Release")
-    s.add_argument("--build-dir", type=Path, help="CubeIDE build folder, if not DIR/<config>")
+    s.add_argument("--build-dir", type=Path,
+                   help="CubeIDE build folder, if not DIR/<config>; with --make, the folder "
+                        "with the objects, map and ELF, if not DIR")
+    s.add_argument("--compile-commands", type=Path, metavar="FILE",
+                   help="with --make or --cmake: compile_commands.json, if not in the "
+                        "usual place")
+    s.add_argument("--map", type=Path, metavar="FILE",
+                   help="with --make or --cmake: the linker map (default: found in the "
+                        "build folder)")
+    s.add_argument("--elf", type=Path, metavar="FILE",
+                   help="with --make or --cmake: the linked ELF image (default: next to the map)")
     s.add_argument("--settings", type=Path,
                    help="flashwarden.yaml (default: in the project or application folder)")
     s.add_argument("--defaults", type=Path, metavar="FILE",
@@ -181,7 +197,16 @@ def run_scan(args, quiet: bool = False) -> list[dict]:
     if any("=" not in m for m in args.path_map):
         raise ValueError("--path-map needs OLD=NEW")
     path_map = [tuple(m.split("=", 1)) for m in args.path_map]
-    if args.cubeide:
+    kind = next((k for k in compiledb.KINDS if getattr(args, k, None)), None)
+    extra = [f"--{o.replace('_', '-')}" for o in ("compile_commands", "map", "elf")
+             if getattr(args, o, None)]
+    if extra and not kind:
+        raise ValueError(f"{', '.join(extra)}: only with --make or --cmake")
+    if kind:
+        builds = [(compiledb.read_build(kind, getattr(args, kind), args.compile_commands,
+                                        args.build_dir, args.map, args.elf, path_map),
+                   args.output)]
+    elif args.cubeide:
         builds = [(cubeide.read_build(args.cubeide, args.config, args.build_dir, path_map),
                    args.output)]
     else:

@@ -12,7 +12,8 @@ the linked image. Vulnerability (CVE) checks are planned; this version lists
 components with no version for checking by hand.
 
 Handles **C firmware, bare metal or FreeRTOS, built with STM32CubeIDE managed
-builds**, and **Zephyr** build folders. `flashwarden check` builds a CubeIDE
+builds, Makefiles or CMake** (STM32CubeMX's Makefile and CMake projects
+included), and **Zephyr** build folders. `flashwarden check` builds the
 project, writes and checks its SBOM and runs code checks (compiler warnings,
 cppcheck with optional MISRA, clang-tidy, complexity, stack usage), locally or
 as a GitHub Action; see [Firmware check](#firmware-check).
@@ -24,7 +25,7 @@ Flashwarden was called MCUSBOM up to 0.3.4; see [Coming from MCUSBOM](#coming-fr
 Flashwarden needs Python 3.10 or later. With [pipx](https://pipx.pypa.io):
 
 ```sh
-pipx install "flashwarden[check] @ git+https://github.com/RajasJoshi/flashwarden@v0.3.7"
+pipx install "flashwarden[check] @ git+https://github.com/RajasJoshi/flashwarden@v0.4.0"
 ```
 
 `[check]` adds spdx-python-model for the SPDX check in `flashwarden check`;
@@ -33,9 +34,9 @@ leave it out if you only scan. Or download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.3.7-py3-none-any.whl` | `pipx install "./flashwarden-0.3.7-py3-none-any.whl[check]"` |
-| `flashwarden_0.3.7_all.deb` (Debian 12+, Ubuntu 22.04+) | `sudo apt install ./flashwarden_0.3.7_all.deb` |
-| `flashwarden-0.3.7-1-any.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.3.7-1-any.pkg.tar.zst` |
+| `flashwarden-0.4.0-py3-none-any.whl` | `pipx install "./flashwarden-0.4.0-py3-none-any.whl[check]"` |
+| `flashwarden_0.4.0_all.deb` (Debian 12+, Ubuntu 22.04+) | `sudo apt install ./flashwarden_0.4.0_all.deb` |
+| `flashwarden-0.4.0-1-any.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.4.0-1-any.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, built on your machine) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden` with the SPDX check
@@ -48,11 +49,14 @@ earlier install). Flashwarden is not on PyPI or the AUR yet.
 
 ## Use
 
-Build your firmware first (CubeIDE: with the linker map enabled), then:
+Build your firmware first, with a linker map (CubeIDE: enable it in the
+build settings; Make or CMake: link with `-Wl,-Map=<name>.map`), then:
 
 ```sh
 flashwarden scan --cubeide path/to/project --config Release -o out/
 flashwarden scan --zephyr path/to/build -o out/     # sysbuild: one SBOM per image
+flashwarden scan --make path/to/project -o out/     # needs compile_commands.json, see below
+flashwarden scan --cmake path/to/build -o out/      # the CMake build folder
 flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-id "$CI_RUN" -o out/
 ```
 
@@ -67,7 +71,9 @@ flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-
 | `--include-files` | Also list every source file in the SBOM |
 | `--image FILE` | Another file you ship, such as the signed binary |
 | `--settings FILE` | Settings file; default `flashwarden.yaml` in the project, see `flashwarden.example.yaml` |
-| `--build-dir DIR` | CubeIDE build folder, if it is not `<project>/<config>` |
+| `--build-dir DIR` | CubeIDE build folder, if it is not `<project>/<config>`; with `--make`, the folder with the objects, map and ELF, if not the project folder |
+| `--compile-commands FILE` | With `--make` or `--cmake`: `compile_commands.json`, if it is not in the project (Make) or build folder (CMake) |
+| `--map FILE`, `--elf FILE` | With `--make` or `--cmake`: the linker map and the ELF, if they are not found (see [Make and CMake](#make-and-cmake)) |
 | `--path-map OLD=NEW` | Scan a build made on another machine |
 | `--strict` | Fail (exit 3) on an unknown version, an unclassified file, a component named only from its folder or file name, or missing evidence |
 | `--variant NAME` | Product variant, such as `eu-868`; overrides `variant` in `flashwarden.yaml` |
@@ -81,13 +87,55 @@ Exit codes: `0` complete, `1` error, `2` SBOM written but evidence is missing,
 `3` `--strict` check failed (all files are still written; the reasons are in
 `summary.md` and on stderr).
 
+### Make and CMake
+
+For a Makefile or CMake project, Flashwarden reads the same evidence as for
+CubeIDE: every compile command, the `.d` dependency files the compiler writes
+(headers) and the linker map (what reached the image). The compile commands
+come from `compile_commands.json`:
+
+- **CMake**: configure with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` (or
+  `set(CMAKE_EXPORT_COMPILE_COMMANDS ON)` in `CMakeLists.txt`) and give the
+  build folder: `flashwarden scan --cmake build/`. The project folder, name and
+  build type come from `CMakeCache.txt`. Makefile and Ninja generators both
+  work (with Ninja the headers come from `.ninja_deps`).
+- **Make**: record the build with [Bear](https://github.com/rizsotto/Bear)
+  (`bear -- make`, on Arch `sudo pacman -S bear`), or let
+  `flashwarden check --make .` write the file from a dry run of make. Then
+  `flashwarden scan --make .` (or `--compile-commands FILE`).
+
+The compiler must write dependency files (`-MMD` or `-MD`; CMake does this by
+itself, STM32CubeMX's Makefiles too), or the headers of those files are
+unknown and a warning says so. The linker map is found in the build folder
+(the one that names the most of the build's objects); give `--map` and
+`--elf` when there are several. Objects in static libraries the project builds
+(`libdrivers.a(uart.o)`) count as their source files; other archives, such as
+newlib or a vendor's prebuilt library, are listed as libraries, as for
+CubeIDE. A CubeMX `.ioc` next to the Makefile or `CMakeLists.txt` gives the
+HAL and CMSIS versions, as for CubeIDE. The SBOM's build element records the
+build system, the CPU from `-mcpu` and the defines every file was compiled
+with (with `--include-files`).
+
+[`examples/make-cmake-f3-demo/`](examples/make-cmake-f3-demo/) is a small
+project that builds both ways:
+
+```fish
+cd examples/make-cmake-f3-demo
+bear -- make; and flashwarden scan --make . -o out-make/
+cmake -B cmake-build -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake
+cmake --build cmake-build; and flashwarden scan --cmake cmake-build -o out-cmake/
+```
+
 ## Firmware check
 
 `flashwarden check` runs everything a firmware change should pass, on one
-STM32CubeIDE project:
+STM32CubeIDE, Make or CMake project:
 
-1. **Build** with `make` from the makefiles CubeIDE generates in `Release/`
-   (no CubeIDE needed), collecting GCC's warnings and `-fstack-usage` data.
+1. **Build**: CubeIDE projects with `make` from the makefiles CubeIDE
+   generates in `Release/` (no CubeIDE needed); Make projects with
+   `make -B`; CMake build folders with `cmake --build --clean-first`. Every
+   file is compiled again, so GCC's warnings and `-fstack-usage` data are
+   collected.
 2. **SBOM**: the same scan as `flashwarden scan`, into `sbom/`.
 3. **SPDX check** of the SBOM with the SPDX 3.0.1 model (offline).
 4. **Licences** of third-party components in the image against your deny and
@@ -101,19 +149,37 @@ STM32CubeIDE project:
 cd ~/firmware/f3-app                              # the folder with .cproject
 flashwarden check --cubeide . --config Release    # build and check
 flashwarden check --cubeide . --no-build          # check what CubeIDE just built
+
+cd ~/firmware/f4-make                             # the folder with the Makefile
+flashwarden check --make .                        # make -B, then check
+
+cd ~/firmware/f4-cmake                            # the folder with CMakeLists.txt
+flashwarden check --cmake build --source .        # configures build/ if it is new
+flashwarden check --cmake build --no-build        # check what is built in build/
 ```
+
+For **Make**, the compile commands come from a dry run (`make -n -B`; nothing
+is built twice) and are written to `compile_commands.json` in the output;
+`--compile-commands FILE` uses a Bear file instead, and `--target` names the
+make goal. For **CMake**, `--source` configures a new build folder with
+`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` and the policy's `build.cmake_args`
+(such as `-DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake`); an existing
+folder is reconfigured only to turn the compile commands on, if they are off.
+The policy, `flashwarden.yaml` and `.clang-tidy` are read from the source
+folder. `--map` and `--elf` are passed to the scan.
 
 It writes `flashwarden-check/` (`-o` changes it): `report.md`, `report.json`,
 `findings.sarif` (for GitHub code scanning or an IDE), `build.log`,
 `compile_commands.json` and `sbom/`. Exit codes: `0` passed, `4` failed (the
 reasons are at the top of `report.md`), `1` error.
 
-Tools: `make` and `arm-none-eabi-gcc` (with newlib) to build; `cppcheck`,
+Tools: `make` (and `cmake` for CMake projects) and `arm-none-eabi-gcc` (with newlib) to build; `cppcheck`,
 `clang-tidy` and spdx-python-model for the checks. A missing check tool is
 skipped with a note; `--require-tools` fails instead (CI does this). On Arch:
 `sudo pacman -S make arm-none-eabi-gcc arm-none-eabi-newlib cppcheck clang`.
 
-**What fails** is set in `flashwarden-check.yaml` next to `.cproject`; every
+**What fails** is set in `flashwarden-check.yaml` in the project folder (next
+to `.cproject`, the Makefile or `CMakeLists.txt`); every
 key is in [`flashwarden-check.example.yaml`](flashwarden-check.example.yaml).
 By default a failed build, an incomplete SBOM, an SBOM the SPDX model rejects,
 a denied licence and new cppcheck errors fail the check; everything else is
@@ -159,9 +225,22 @@ job summary, adds findings as annotations on the changed lines and uploads the
 reports and the SBOM as the `flashwarden-check` artifact. `evidence.json` is
 left out of the artifact (it lists your files and hashes) unless
 `upload-evidence: "true"`. With `sarif: "true"` findings also go to code
-scanning. Inputs: `project`, `config`, `policy`, `path-map`, `baseline`,
+scanning. Inputs: `build-system` (`cubeide`, `make` or `cmake`), `project`
+(the project folder, or the CMake build folder), `source` (CMake: the folder
+with `CMakeLists.txt`), `target`, `config`, `policy`, `path-map`, `baseline`,
 `build-id`, `arm-toolchain`, `output`, `artifact-name`, `upload-evidence`,
-`sarif`, `fail`; outputs: `result`, `exit-code`, `sbom`, `report`.
+`sarif`, `fail`; outputs: `result`, `exit-code`, `sbom`, `report`. For
+CMake it also installs `cmake` and Ninja. A Make or CMake project needs no
+generated files in git: the workflow builds it from its own Makefile or
+`CMakeLists.txt`:
+
+```yaml
+      - uses: RajasJoshi/flashwarden@FLASHWARDEN_COMMIT_SHA
+        with:
+          build-system: cmake
+          project: build             # the build folder the check configures
+          source: .                  # the folder with CMakeLists.txt
+```
 
 ### Git and SHA-256 repositories
 
@@ -178,8 +257,10 @@ plain dicts:
 ```python
 from flashwarden import api
 report = api.check("path/to/project", output="check-out")   # report.json content
+report = api.check("build", kind="cmake", source=".", output="check-out")
 print(report["passed"], [s["name"] + ": " + s["status"] for s in report["steps"]])
 sbom = api.scan(cubeide="path/to/project", config="Release", output="out")
+sbom = api.scan(cmake="path/to/build", output="out")              # or make="path/to/project"
 print(sbom["code"], sbom["results"][0]["components"])          # scan.json content
 ```
 
@@ -477,8 +558,15 @@ library Flashwarden knows.
 - Dependencies come from direct `#include` lines.
 - Libraries built from source have no package hash.
 - Each image is scanned on its own; there is no combined product SBOM yet.
-- C++, CubeIDE CMake projects, IAR, link-time optimisation and prebuilt library
-  contents are not handled.
+- C++, IAR, Keil, link-time optimisation and prebuilt library contents are not
+  handled. An STM32 project that builds with CMake (from STM32CubeMX, or the
+  STM32 VS Code extension) is scanned as a CMake build with `--cmake`.
+- Make and CMake support has been tested on the example project and made-up
+  builds, not yet on a large real project. A Makefile whose dry run (`make -n`)
+  runs commands or misses compiles needs a Bear file (`--compile-commands`).
+- Two objects with the same name in two of the project's own static libraries
+  cannot be told apart in the linker map: their bytes are not counted, with a
+  warning.
 
 ## Coming from MCUSBOM
 
@@ -498,7 +586,7 @@ Each time an old file or folder is used, `summary.md` says so under Warnings.
 
 ```fish
 pipx uninstall mcusbom
-pipx install git+https://github.com/RajasJoshi/flashwarden@v0.3.7
+pipx install git+https://github.com/RajasJoshi/flashwarden@v0.4.0
 mv ~/.config/mcusbom ~/.config/flashwarden    # if you made one
 mv mcusbom.yaml flashwarden.yaml               # in each project that has one
 ```
@@ -514,7 +602,8 @@ Please report security problems in Flashwarden privately, as
 ```sh
 pip install -e '.[test]'    # in a virtual environment
 pytest                      # end-to-end tests need arm-none-eabi-gcc (one also -ar);
-                            # check tests also make, cppcheck and clang-tidy
+                            # check tests also make, cppcheck and clang-tidy;
+                            # Make and CMake tests make, cmake and ninja
 packaging/deb/build-deb.sh dist/*.whl spdx_python_model-0.0.6-py3-none-any.whl dist/
 packaging/arch/build-arch.sh dist/flashwarden-*.tar.gz dist/   # needs docker
 python tools/check_spdx.py out/firmware.spdx.json   # needs spdx-python-model

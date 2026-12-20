@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # flashwarden-check.yaml: what `flashwarden check` runs and what fails it.
-# Put it next to the project's .cproject; every key is optional and the values
-# below are the defaults. Paths are relative to this file.
+# Put it in the project folder (next to .cproject, the Makefile or
+# CMakeLists.txt); every key is optional and the values below are the defaults.
+# Paths are relative to this file.
 
 config: Release              # CubeIDE build configuration (default: the first one found)
 
@@ -11,6 +12,11 @@ build:
   path_map: []               # OLD=NEW for absolute paths in the generated makefiles,
                              # e.g. "/home/rajas/STM32CubeIDE/workspace=/home/runner/work/fw"
                              # (CI usually passes this with --path-map instead)
+  target: null               # Make goal or CMake target to build (default: the default one)
+  cmake_args: []             # CMake only: options when the check configures a new build
+                             # folder (--source), e.g.
+                             # ["-DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake",
+                             #  "-DCMAKE_BUILD_TYPE=Release", "-G", "Ninja"]
 
 scope: first-party           # code checks on your code only; "all" adds vendor code
 exclude: []                  # glob patterns never checked, e.g. ["Core/Src/syscalls.c"]

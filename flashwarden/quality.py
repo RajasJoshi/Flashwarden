@@ -181,27 +181,72 @@ def run_logged(command: list[str], cwd: Path, env: dict, log: Path, echo: bool) 
         return process.wait()
 
 
-def compile_commands(build_dir: Path, env: dict, make: str = "make") -> list[CompileCommand]:
+def compile_commands(build_dir: Path, env: dict, make: str = "make",
+                     target: str | None = "all") -> list[CompileCommand]:
     """The compile commands of the build, from a dry run of its makefile
-    (`make -n -B all`): nothing is compiled, and every file is listed."""
-    result = subprocess.run([make, "-n", "-B", "all"], cwd=build_dir, env=env,
+    (`make -n -B all`): nothing is compiled, and every file is listed.
+    -w names the folder of each recursive make, so its relative paths resolve."""
+    command = [make, "-n", "-B", "-w", *([target] if target else [])]
+    result = subprocess.run(command, cwd=build_dir, env=env,
                             capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
-        raise ValueError(f"make -n -B all failed in {build_dir}: "
+        raise ValueError(f"make {' '.join(command[1:])} failed in "
+                         f"{build_dir}: "
                          + (result.stderr.strip().splitlines() or ["no output"])[-1])
     return parse_dry_run(result.stdout, build_dir)
 
 
+def load_compile_commands(path: Path) -> list[CompileCommand]:
+    """compile_commands.json (from CMake or bear) as CompileCommand objects;
+    entries that compile nothing to an object are left out."""
+    from . import compiledb
+    entries = json.loads(path.read_text("utf-8"))
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: expected a list of compile commands")
+    commands: dict[Path, CompileCommand] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or "file" not in entry or "directory" not in entry:
+            continue
+        words = compiledb.arguments(entry)
+        while words and Path(words[0]).name in compiledb._LAUNCHERS:
+            words = words[1:]
+        if not words or not compiledb.compiles(words):
+            continue
+        directory = Path(entry["directory"])
+        file = Path(entry["file"])
+        file = (file if file.is_absolute() else directory / file).resolve()
+        if file.suffix not in SOURCE_SUFFIXES:
+            continue
+        commands[file] = CompileCommand(directory.resolve(), file, words,
+                                        entry.get("output") or compiledb.option_value(words,
+                                                                                      "-o"))
+    return list(commands.values())
+
+
+_MAKE_DIR = re.compile(r"^\S*make(?:\[\d+\])?: (Entering|Leaving) directory [`'\u2018](.+?)['\u2019]$")
+
+
 def parse_dry_run(text: str, build_dir: Path) -> list[CompileCommand]:
     commands: dict[Path, CompileCommand] = {}
+    folders = [build_dir.resolve()]
     for line in text.splitlines():
         line = line.strip()
+        moved = _MAKE_DIR.match(line)
+        if moved:
+            if moved.group(1) == "Entering":
+                folders.append(Path(moved.group(2)).resolve())
+            elif len(folders) > 1:
+                folders.pop()
+            continue
         if not line or "-c" not in line:
             continue
         try:
             words = shlex.split(line)
         except ValueError:
             continue
+        from .compiledb import _LAUNCHERS
+        while words and Path(words[0]).name in _LAUNCHERS:
+            words = words[1:]
         if not words or not COMPILER.match(words[0]) or "-c" not in words:
             continue
         source, output, skip = None, None, False
@@ -219,9 +264,10 @@ def parse_dry_run(text: str, build_dir: Path) -> list[CompileCommand]:
                 source = word
         if source is None:
             continue
-        file = (build_dir / source).resolve() if not Path(source).is_absolute() \
+        here = folders[-1]
+        file = (here / source).resolve() if not Path(source).is_absolute() \
             else Path(source).resolve()
-        commands[file] = CompileCommand(build_dir.resolve(), file, words, output)
+        commands[file] = CompileCommand(here, file, words, output)
     return list(commands.values())
 
 
