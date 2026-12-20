@@ -4,7 +4,7 @@
 # finished PKGBUILD and .pkg.tar.zst to the GitHub release. To build it
 # yourself: put this PKGBUILD in an empty folder and run `makepkg -si`.
 pkgname=flashwarden
-pkgver=0.3.7
+pkgver=0.3.8
 pkgrel=1
 _spdxver=0.0.6
 pkgdesc="Firmware SBOM and code checks for microcontrollers (SPDX 3.0.1 from STM32CubeIDE and Zephyr builds)"

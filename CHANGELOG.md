@@ -2,6 +2,15 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.3.8 (2026-12-20)
+
+Fixes the release job that stopped the 0.3.7 release.
+
+- The checksum step downloaded every artifact of the run, including the
+  action self-test's report, whose `sbom/` folder made `sha256sum` fail.
+  It now downloads only the python, deb and arch artifacts, and stops
+  with a clear error if a folder ever turns up in `dist/`.
+
 ## 0.3.7 (2026-12-19)
 
 Fixes the Arch Linux package build that stopped the 0.3.6 release.
