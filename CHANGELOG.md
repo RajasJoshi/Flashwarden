@@ -2,6 +2,17 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.3.7 (2026-12-19)
+
+Fixes the Arch Linux package build that stopped the 0.3.6 release.
+
+- The Arch package's `check()` runs the tests, and three fingerprint tests
+  need git, which a clean `archlinux:base-devel` container does not have.
+  `git` is now in the PKGBUILD's `checkdepends` and in the release job's
+  package list.
+- Tests that need git now skip when git is not installed, like the tests
+  that need the Arm toolchain, so the test suite passes on any machine.
+
 ## 0.3.6 (2026-12-18)
 
 Firmware check: build, SBOM and code quality in one command, locally or in

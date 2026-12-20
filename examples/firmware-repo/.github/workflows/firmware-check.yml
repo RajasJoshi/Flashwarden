@@ -35,8 +35,8 @@ jobs:
           fetch-depth: 0         # tags, so the SBOM version comes from git describe
           submodules: recursive  # if libraries come in as submodules
       # Pin to the commit of the release you use: replace the SHA with the one
-      # `git rev-parse v0.3.6` prints in your flashwarden clone.
-      - uses: RajasJoshi/flashwarden@FLASHWARDEN_COMMIT_SHA # v0.3.6
+      # `git rev-parse v0.3.7` prints in your flashwarden clone.
+      - uses: RajasJoshi/flashwarden@FLASHWARDEN_COMMIT_SHA # v0.3.7
         with:
           project: .                 # folder with .cproject
           config: Release
