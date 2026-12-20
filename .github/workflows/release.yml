@@ -100,7 +100,7 @@ jobs:
       - name: Build with makepkg from the sdist
         run: |
           pacman -Syu --noconfirm --needed python python-yaml python-build python-installer \
-            python-setuptools python-wheel python-pytest
+            python-setuptools python-wheel python-pytest git
           sdist=$(ls dist/flashwarden-*.tar.gz)
           version=$(basename "$sdist" .tar.gz); version=${version#flashwarden-}
           sum=$(sha256sum "$sdist" | cut -d' ' -f1)

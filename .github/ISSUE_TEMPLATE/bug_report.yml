@@ -16,7 +16,7 @@ body:
     attributes:
       label: Flashwarden version
       description: Output of `flashwarden --version`
-      placeholder: "0.3.6"
+      placeholder: "0.3.7"
     validations:
       required: true
   - type: dropdown

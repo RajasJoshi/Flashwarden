@@ -24,7 +24,7 @@ Flashwarden was called MCUSBOM up to 0.3.4; see [Coming from MCUSBOM](#coming-fr
 Flashwarden needs Python 3.10 or later. With [pipx](https://pipx.pypa.io):
 
 ```sh
-pipx install "flashwarden[check] @ git+https://github.com/RajasJoshi/flashwarden@v0.3.6"
+pipx install "flashwarden[check] @ git+https://github.com/RajasJoshi/flashwarden@v0.3.7"
 ```
 
 `[check]` adds spdx-python-model for the SPDX check in `flashwarden check`;
@@ -33,9 +33,9 @@ leave it out if you only scan. Or download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.3.6-py3-none-any.whl` | `pipx install "./flashwarden-0.3.6-py3-none-any.whl[check]"` |
-| `flashwarden_0.3.6_all.deb` (Debian 12+, Ubuntu 22.04+) | `sudo apt install ./flashwarden_0.3.6_all.deb` |
-| `flashwarden-0.3.6-1-any.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.3.6-1-any.pkg.tar.zst` |
+| `flashwarden-0.3.7-py3-none-any.whl` | `pipx install "./flashwarden-0.3.7-py3-none-any.whl[check]"` |
+| `flashwarden_0.3.7_all.deb` (Debian 12+, Ubuntu 22.04+) | `sudo apt install ./flashwarden_0.3.7_all.deb` |
+| `flashwarden-0.3.7-1-any.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.3.7-1-any.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, built on your machine) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden` with the SPDX check
@@ -498,7 +498,7 @@ Each time an old file or folder is used, `summary.md` says so under Warnings.
 
 ```fish
 pipx uninstall mcusbom
-pipx install git+https://github.com/RajasJoshi/flashwarden@v0.3.6
+pipx install git+https://github.com/RajasJoshi/flashwarden@v0.3.7
 mv ~/.config/mcusbom ~/.config/flashwarden    # if you made one
 mv mcusbom.yaml flashwarden.yaml               # in each project that has one
 ```

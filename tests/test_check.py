@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / "examples" / "cubeide-f3-demo"
 OLD_WORKSPACE = "/home/dev/STM32CubeIDE/workspace_2.0.0/f3-demo"
 
+needs_git = pytest.mark.skipif(not shutil.which("git"), reason="needs git")
 needs_build = pytest.mark.skipif(
     not (shutil.which("arm-none-eabi-gcc") and shutil.which("make")),
     reason="needs arm-none-eabi-gcc and make")
@@ -213,6 +214,7 @@ def test_command_line_exit_codes(demo, tmp_path, capsys):
 
 
 @needs_build
+@needs_git
 def test_sha256_git_commit_goes_into_the_sbom_in_full(demo, tmp_path):
     try:
         git(demo, "init", "-q", "--object-format=sha256")

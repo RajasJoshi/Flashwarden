@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flashwarden"
-version = "0.3.6"
+version = "0.3.7"
 description = "Firmware SBOM and security tooling for microcontrollers: SPDX 3.0.1 SBOMs from the build itself"
 readme = "README.md"
 license = "Apache-2.0"

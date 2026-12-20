@@ -11,6 +11,7 @@ import pytest
 from flashwarden import cubeide, gnu, identify
 from flashwarden.cli import main
 
+needs_git = pytest.mark.skipif(not shutil.which("git"), reason="needs git")
 needs_gcc = pytest.mark.skipif(not shutil.which("arm-none-eabi-gcc"),
                                reason="arm-none-eabi-gcc not installed")
 
@@ -1073,6 +1074,7 @@ def copy_of(step: int, edit=lambda text: text) -> list[tuple[str, bytes]]:
     return [(name, edit(text).encode()) for name, text in state.items()]
 
 
+@needs_git
 def test_fingerprints_place_a_copy_in_upstream_history(upstream):
     _, package = upstream
     assert package["releases"] == {"v1.5": 0, "v1.6": 1}
@@ -1091,6 +1093,7 @@ def test_fingerprints_place_a_copy_in_upstream_history(upstream):
     assert "none of the 4 file(s) matches" in changed.describe()
 
 
+@needs_git
 def test_fingerprint_files_round_trip_and_are_checked(upstream, tmp_path):
     _, package = upstream
     target = tmp_path / "prints.json.gz"
@@ -1112,6 +1115,7 @@ def test_bundled_fingerprints_cover_freemodbus_and_libopencm3():
     assert all(len(e[1]) == 16 for e in bundled["libopencm3"]["files"][:50])
 
 
+@needs_git
 def test_fingerprints_command(upstream, tmp_path):
     repo, _ = upstream
     target = tmp_path / "mine.json.gz"
@@ -1123,6 +1127,7 @@ def test_fingerprints_command(upstream, tmp_path):
 
 
 @needs_gcc
+@needs_git
 def test_f3_project_with_templates_footers_origins_and_inferred_versions(tmp_path, upstream):
     root = f3_project(tmp_path / "Application")
     # FreeRTOS's configuration template with your settings, included by main.c.
