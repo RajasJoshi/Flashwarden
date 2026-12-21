@@ -673,9 +673,8 @@ fn loose_objects(build: &Build, arena: &mut Vec<Component>, components: &[usize]
         let find = |arena: &Vec<Component>, added: &Vec<usize>, keys: &[&str]| -> Option<usize> {
             components.iter().chain(added.iter()).find(|&&i| keys.contains(&arena[i].key.as_str())).copied()
         };
-        let target;
-        if toolchain && GCC_RUNTIME_OBJECT.is_match(name) {
-            target = match find(arena, &added, &["libgcc"]) {
+        let target = if toolchain && GCC_RUNTIME_OBJECT.is_match(name) {
+            match find(arena, &added, &["libgcc"]) {
                 Some(t) => t,
                 None => {
                     let version = gcc.and_then(|g| arena[g].version.clone());
@@ -688,9 +687,9 @@ fn loose_objects(build: &Build, arena: &mut Vec<Component>, components: &[usize]
                     added.push(arena.len() - 1);
                     arena.len() - 1
                 }
-            };
+            }
         } else if toolchain && LIBC_STARTUP_OBJECT.is_match(name) {
-            target = match find(arena, &added, &["newlib-c_nano", "newlib-c"]) {
+            match find(arena, &added, &["newlib-c_nano", "newlib-c"]) {
                 Some(t) => t,
                 None => {
                     let mut c = Component::new("newlib-c", "newlib libc", "toolchain");
@@ -703,7 +702,7 @@ fn loose_objects(build: &Build, arena: &mut Vec<Component>, components: &[usize]
                     added.push(arena.len() - 1);
                     arena.len() - 1
                 }
-            };
+            }
         } else {
             let mut c = Component::new(format!("prebuilt-object-{}", slug(name)), name.clone(), "prebuilt");
             c.notes = vec!["object file the linker used, with no source or dependency file: contents are not analysed; named only from its file name".into()];
@@ -718,7 +717,7 @@ fn loose_objects(build: &Build, arena: &mut Vec<Component>, components: &[usize]
             arena.push(c);
             added.push(arena.len() - 1);
             continue;
-        }
+        };
         let comp = &mut arena[target];
         comp.notes.push(format!(
             "includes the startup object {name}{}",

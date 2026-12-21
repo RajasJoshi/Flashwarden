@@ -10,7 +10,6 @@ rust-version = "1.89"
 license = "Apache-2.0"
 authors = ["Rajas Joshi"]
 repository = "https://github.com/RajasJoshi/flashwarden"
-homepage = "https://github.com/RajasJoshi/flashwarden"
 
 [profile.release]
 lto = true
