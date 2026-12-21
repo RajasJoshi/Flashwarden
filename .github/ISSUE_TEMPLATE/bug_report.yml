@@ -32,8 +32,8 @@ body:
   - type: input
     id: environment
     attributes:
-      label: Operating system and Python version
-      placeholder: "Arch Linux, Python 3.13"
+      label: Operating system, and how you installed Flashwarden
+      placeholder: "Arch Linux, release package"
   - type: textarea
     id: command
     attributes:
