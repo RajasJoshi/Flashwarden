@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "flashwarden"
+description = "Firmware SBOM and security tooling for microcontrollers: SPDX 3.0.1 SBOMs from the build itself"
+readme = "../../README.md"
+keywords = ["sbom", "spdx", "firmware", "embedded", "microcontroller"]
+categories = ["embedded", "development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+include = ["src/**", "data/**", "Cargo.toml"]
+
+[dependencies]
+flate2 = "1.1"
+indexmap = { version = "2.15", features = ["serde"] }
+jsonschema = { version = "0.67", default-features = false }
+regex = "1.13"
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.11"
+shlex = "2.0"
+uuid = { version = "1.29", features = ["v5"] }
+yaml-rust2 = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

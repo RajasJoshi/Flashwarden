@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The `scan`, `library` and `fingerprints` commands, as functions: they
+//! write the same files whether the command line or a program calls them.
+
+use std::path::{Path, PathBuf};
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::build::Build;
+use crate::libraries::{self, Defaults, Library};
+use crate::scan::{self, Inventory};
+use crate::settings::{self, CliValues};
+use crate::yaml::Yaml;
+use crate::{compiledb, cubeide, fingerprints, spdx3, util, zephyr, Error, Result, VERSION};
+
+/// The options of `flashwarden scan`. Exactly one of cubeide, zephyr, make
+/// and cmake names the build.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanOptions {
+    pub cubeide: Option<PathBuf>,
+    pub zephyr: Option<PathBuf>,
+    pub make: Option<PathBuf>,
+    pub cmake: Option<PathBuf>,
+    pub config: Option<String>,
+    pub build_dir: Option<PathBuf>,
+    pub compile_commands: Option<PathBuf>,
+    pub map: Option<PathBuf>,
+    pub elf: Option<PathBuf>,
+    pub settings: Option<PathBuf>,
+    pub defaults: Option<PathBuf>,
+    pub no_defaults: bool,
+    pub libraries: Vec<PathBuf>,
+    pub supplier: Option<String>,
+    pub contact: Option<String>,
+    pub license: Option<String>,
+    pub path_map: Vec<String>,
+    pub image: Vec<PathBuf>,
+    pub include_files: bool,
+    pub strict: bool,
+    pub variant: Option<String>,
+    pub build_id: Option<String>,
+    pub fingerprints: Vec<PathBuf>,
+    pub no_fingerprints: bool,
+    /// Default: flashwarden-out
+    pub output: Option<PathBuf>,
+}
+
+/// What one scanned image produced.
+#[derive(Clone, Debug)]
+pub struct ScanRecord {
+    pub output: PathBuf,
+    /// 0 complete, 2 evidence missing, 3 the strict check failed.
+    pub code: i32,
+    pub inventory: Inventory,
+    pub problems: Vec<String>,
+}
+
+/// OLD=NEW pairs.
+pub fn path_pairs(maps: &[String], message: &str) -> Result<Vec<(String, String)>> {
+    maps.iter().map(|m| m.split_once('=').map(|(a, b)| (a.to_string(), b.to_string())).ok_or_else(|| Error::msg(message))).collect()
+}
+
+/// Scan as the 'scan' command does and write its files. Returns one record
+/// per image.
+pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
+    let path_map = path_pairs(&args.path_map, "--path-map needs OLD=NEW")?;
+    let given: Vec<&str> = [("cubeide", &args.cubeide), ("zephyr", &args.zephyr), ("make", &args.make), ("cmake", &args.cmake)]
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(k, _)| *k)
+        .collect();
+    if given.len() != 1 {
+        return Err(Error::msg("give one of --cubeide, --zephyr, --make or --cmake"));
+    }
+    let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
+    let kind = if args.make.is_some() {
+        Some("make")
+    } else if args.cmake.is_some() {
+        Some("cmake")
+    } else {
+        None
+    };
+    let extra: Vec<&str> = [("--compile-commands", &args.compile_commands), ("--map", &args.map), ("--elf", &args.elf)]
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(k, _)| *k)
+        .collect();
+    if !extra.is_empty() && kind.is_none() {
+        return Err(Error::msg(format!("{}: only with --make or --cmake", extra.join(", "))));
+    }
+    let mut builds: Vec<(Build, PathBuf)> = Vec::new();
+    if let Some(kind) = kind {
+        let folder = if kind == "make" { args.make.as_ref() } else { args.cmake.as_ref() }.expect("checked above");
+        builds.push((
+            compiledb::read_build(
+                kind,
+                folder,
+                args.compile_commands.as_deref(),
+                args.build_dir.as_deref(),
+                args.map.as_deref(),
+                args.elf.as_deref(),
+                &path_map,
+            )?,
+            output,
+        ));
+    } else if let Some(project) = &args.cubeide {
+        builds.push((cubeide::read_build(project, args.config.as_deref(), args.build_dir.as_deref(), &path_map)?, output));
+    } else if let Some(folder) = &args.zephyr {
+        let domains = zephyr::domains(folder)?;
+        if domains.len() > 1 && (!args.image.is_empty() || args.build_id.is_some()) {
+            return Err(Error::msg("--image and --build-id are ambiguous with sysbuild: scan one image folder"));
+        }
+        for (name, dir) in domains {
+            let out = if name.is_empty() { output.clone() } else { output.join(&name) };
+            builds.push((zephyr::read_build(&dir, &path_map)?, out));
+        }
+    }
+    let prints = if args.no_fingerprints { IndexMap::new() } else { fingerprints::load(&args.fingerprints, true)? };
+    let (defaults_path, defaults) = read_defaults(args)?;
+    let library_paths = library_paths(args, defaults_path.as_deref(), &defaults);
+    let library_list = libraries::load(&library_paths)?;
+    let notes = legacy_folder_notes(args, defaults_path.as_deref(), &library_paths);
+    let mut records = Vec::new();
+    for (build, out) in builds {
+        records.push(run_one(args, &build, &out, &prints, defaults_path.as_deref(), &defaults, &library_list, &notes, quiet)?);
+    }
+    Ok(records)
+}
+
+/// Your defaults.yaml: --defaults, else the one in your config folder.
+fn read_defaults(args: &ScanOptions) -> Result<(Option<PathBuf>, Defaults)> {
+    if args.no_defaults {
+        if args.defaults.is_some() {
+            return Err(Error::msg("--defaults and --no-defaults together"));
+        }
+        return Ok((None, Defaults::default()));
+    }
+    let path = args.defaults.clone().unwrap_or_else(|| libraries::active_config_dir().0.join("defaults.yaml"));
+    if !path.is_file() {
+        if args.defaults.is_some() {
+            return Err(Error::msg(format!("defaults file not found: {}", path.display())));
+        }
+        return Ok((None, Defaults::default()));
+    }
+    let defaults = libraries::load_defaults(&path)?;
+    Ok((Some(path), defaults))
+}
+
+/// Library lists: those defaults.yaml names (else the libraries folder beside
+/// it, or in your config folder, if it exists), then --libraries.
+fn library_paths(args: &ScanOptions, defaults_path: Option<&Path>, defaults: &Defaults) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if !args.no_defaults {
+        let folder = match defaults_path {
+            Some(p) => p.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            None => libraries::active_config_dir().0,
+        }
+        .join("libraries");
+        paths = match &defaults.libraries {
+            Some(l) => l.clone(),
+            None if folder.is_dir() => vec![folder],
+            None => Vec::new(),
+        };
+    }
+    paths.extend(args.libraries.iter().cloned());
+    paths
+}
+
+/// A warning when your defaults or libraries came from the old ~/.config/mcusbom.
+fn legacy_folder_notes(args: &ScanOptions, defaults_path: Option<&Path>, library_paths: &[PathBuf]) -> Vec<String> {
+    let (folder, old) = libraries::active_config_dir();
+    if !old || args.no_defaults || args.defaults.is_some() {
+        return Vec::new();
+    }
+    let top = util::resolve(&folder);
+    let used = defaults_path.iter().map(|p| p.to_path_buf()).chain(library_paths.iter().cloned()).any(|p| util::inside(&util::resolve(&p), &top));
+    if used {
+        vec![libraries::legacy_folder_note(&folder)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The project's settings file: --settings, else flashwarden.yaml, else the
+/// old name mcusbom.yaml. Returns it and any warning about the old name.
+fn project_settings(given: Option<&Path>, project_dir: &Path) -> (Option<PathBuf>, Vec<String>) {
+    if let Some(g) = given {
+        return (Some(g.to_path_buf()), Vec::new());
+    }
+    let new = project_dir.join("flashwarden.yaml");
+    let old = project_dir.join(format!("{}.yaml", libraries::OLD_NAME));
+    if new.is_file() {
+        let notes = if old.is_file() {
+            vec![format!(
+                "{} is ignored because flashwarden.yaml is there; move anything you still need from it into flashwarden.yaml and delete it",
+                util::shown(&old)
+            )]
+        } else {
+            Vec::new()
+        };
+        return (Some(new), notes);
+    }
+    if old.is_file() {
+        return (Some(old.clone()), vec![format!("settings read from {}, the old name (MCUSBOM); rename it to flashwarden.yaml", util::shown(&old))]);
+    }
+    (None, Vec::new())
+}
+
+/// Scan one image and write its files.
+#[allow(clippy::too_many_arguments)]
+fn run_one(
+    args: &ScanOptions,
+    build: &Build,
+    output: &Path,
+    prints: &IndexMap<String, fingerprints::Package>,
+    defaults_path: Option<&Path>,
+    defaults: &Defaults,
+    library_list: &[Library],
+    notes: &[String],
+    quiet: bool,
+) -> Result<ScanRecord> {
+    let (settings_path, settings_notes) = project_settings(args.settings.as_deref(), &build.project_dir);
+    let cli = CliValues { supplier: args.supplier.clone(), contact: args.contact.clone(), license: args.license.clone() };
+    if let Some(l) = cli.license.as_ref().filter(|l| !l.is_empty()) {
+        settings::check_license(l, "--license must be an SPDX licence expression")?;
+    }
+    let project = settings::load_config(settings_path.as_deref())?;
+    let config = settings::merge_settings(project, settings_path.as_deref(), defaults, defaults_path, &cli, library_list.to_vec());
+    let mut inventory = scan::scan(build, &config, prints)?;
+    inventory.warnings.extend(settings_notes);
+    inventory.warnings.extend(notes.iter().cloned());
+    inventory.images.extend(args.image.iter().map(|p| util::resolve(p)));
+    let missing: Vec<String> = inventory.images.iter().filter(|p| !p.is_file()).map(|p| format!("shipped image not found: {}", util::name(p))).collect();
+    inventory.incomplete.extend(missing);
+    if let Some(v) = args.variant.as_ref().filter(|v| !v.is_empty()) {
+        inventory.variant = Some(v.clone());
+    }
+    scan::identify_build(&mut inventory, build, args.build_id.as_deref());
+    let problems = if args.strict { scan::strict_problems(&inventory) } else { Vec::new() };
+    let document = spdx3::document(&inventory, build, args.include_files);
+    std::fs::create_dir_all(output).map_err(|e| Error::io(output, e))?;
+    let target = output.join("firmware.spdx.json");
+    write(&target, &spdx3::dumps(&document))?;
+    let summary_text = summary(&inventory, &problems);
+    write(&output.join("summary.md"), &summary_text)?;
+    write(&output.join("evidence.json"), &util::dumps(&evidence(&inventory), 1, true))?;
+    let code = if !problems.is_empty() {
+        3
+    } else if !inventory.incomplete.is_empty() {
+        2
+    } else {
+        0
+    };
+    write(&output.join("scan.json"), &util::dumps(&scan_record(&inventory, &problems, code), 1, true))?;
+    if !quiet {
+        println!("{summary_text}");
+        println!("Wrote {} (share) and {} (keep: lists your files)", target.display(), output.join("evidence.json").display());
+    }
+    if !problems.is_empty() {
+        eprintln!("flashwarden: strict check failed for {}:", output.display());
+        for problem in &problems {
+            eprintln!("  - {problem}");
+        }
+    }
+    Ok(ScanRecord { output: output.to_path_buf(), code, inventory, problems })
+}
+
+fn write(path: &Path, text: &str) -> Result<()> {
+    std::fs::write(path, text).map_err(|e| Error::io(path, e))
+}
+
+fn or_empty(value: Option<u64>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+/// summary.md: what a person reads after a scan.
+pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
+    let mut rows = vec![
+        "| Component | Version | Type | Evidence | Files | Bytes linked | Licence | Licence from |".to_string(),
+        "| --- | --- | --- | --- | --- | --- | --- | --- |".to_string(),
+    ];
+    for c in &inventory.components {
+        let version =
+            format!("{}{}", c.version.as_deref().unwrap_or("unknown"), if c.version_from.as_deref() == Some("inferred") { " (inferred)" } else { "" });
+        rows.push(format!(
+            "| {} | {version} | {} | {} | {} | {} | {} | {} |",
+            c.name,
+            c.category,
+            c.evidence_level(),
+            c.files.len(),
+            or_empty(c.linked_bytes),
+            c.shown_license(),
+            c.license_from()
+        ));
+    }
+    let mut head = vec![
+        format!("- Variant: {}", inventory.variant.as_deref().unwrap_or("not set")),
+        format!(
+            "- Build ID: {}{}",
+            inventory.build_id.as_deref().unwrap_or("none"),
+            if inventory.build_id.is_some() { format!(" (from {})", inventory.build_id_from.as_deref().unwrap_or("None")) } else { String::new() }
+        ),
+        format!("- ELF SHA-256: {}", inventory.firmware_sha256.as_deref().unwrap_or("no ELF found")),
+    ];
+    for (key, label, value) in [
+        ("supplier", "Supplier", Some(inventory.supplier.clone())),
+        ("contact", "Contact", inventory.contact.clone()),
+        ("license", "Licence of your code", inventory.license.clone()),
+    ] {
+        match (inventory.settings_from.get(key).filter(|w| !w.is_empty()), value.filter(|v| !v.is_empty())) {
+            (Some(place), Some(v)) => head.push(format!("- {label}: {v} (from {place})")),
+            _ => head.push(format!("- {label}: not set")),
+        }
+    }
+    let mut parts = vec![format!("# SBOM summary: {}", inventory.product), String::new()];
+    parts.extend(head);
+    parts.push(String::new());
+    parts.extend(rows);
+    let by_hand: Vec<_> = inventory.components.iter().filter(|c| c.cve_check() == Some("by hand")).collect();
+    if !by_hand.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Check by hand for known vulnerabilities".into(),
+            String::new(),
+            "These have no version, so a vulnerability (CVE) database cannot be matched to them. Check each one's security advisories and fixes against your copy:".into(),
+            String::new(),
+        ]);
+        parts.extend(by_hand.iter().map(|c| format!("- {}: {}", c.name, c.cve_hint())));
+    }
+    if !inventory.libraries.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Libraries from your library list".into(),
+            String::new(),
+            "| Library | Folder | Found by | Used |".into(),
+            "| --- | --- | --- | --- |".into(),
+        ]);
+        for lib in &inventory.libraries {
+            parts.push(format!(
+                "| {} | {} | {} | {} |",
+                lib.name,
+                lib.folder,
+                lib.how,
+                if lib.used { "yes" } else { "no: the project's flashwarden.yaml names it" }
+            ));
+        }
+    }
+    if !inventory.folders.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Your code by folder".into(),
+            String::new(),
+            "Check that each folder is yours. A folder that is someone else's code belongs under 'vendored' in flashwarden.yaml, or in your library list if you copy it into other projects too.".into(),
+            String::new(),
+            "| Folder | Files | Bytes linked | Licences | Copyright lines |".into(),
+            "| --- | --- | --- | --- | --- |".into(),
+        ]);
+        for row in &inventory.folders {
+            let mut holders = row.holders.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            if row.holders.len() > 4 {
+                holders += &format!(" and {} more", row.holders.len() - 4);
+            }
+            let licenses = row.licenses.iter().cloned().collect::<Vec<_>>().join(", ");
+            parts.push(format!(
+                "| {} | {} | {} | {} | {} |",
+                row.folder,
+                row.files,
+                or_empty(row.bytes),
+                if licenses.is_empty() { "none stated".to_string() } else { licenses },
+                if holders.is_empty() { "none".to_string() } else { holders }
+            ));
+        }
+    }
+    if !inventory.templates.is_empty() {
+        parts.extend([
+            String::new(),
+            "Library configuration templates in your code. They hold your settings; their licence and copyright header is the library's and is not counted as yours:".into(),
+            String::new(),
+        ]);
+        for t in &inventory.templates {
+            let header: Vec<String> = t.license.iter().cloned().chain(t.holders.iter().cloned()).filter(|x| !x.is_empty()).collect();
+            let header = if header.is_empty() { "no header".to_string() } else { header.join(", ") };
+            parts.push(format!("- {}: {} template ({header})", t.file, t.library));
+        }
+    }
+    for (title, items) in [("Strict check failed", strict), ("Scan incomplete", &inventory.incomplete[..]), ("Warnings", &inventory.warnings[..])] {
+        if !items.is_empty() {
+            parts.extend([String::new(), format!("## {title}"), String::new()]);
+            parts.extend(items.iter().map(|x| format!("- {x}")));
+        }
+    }
+    parts.join("\n") + "\n"
+}
+
+/// evidence.json: every file of every component, with its hash and class.
+pub fn evidence(inventory: &Inventory) -> Value {
+    let mut rows = Vec::new();
+    for c in &inventory.components {
+        let mut files: Vec<_> = c.files.values().collect();
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        for f in files {
+            rows.push(json!({
+                "component": c.name, "version": c.version, "evidence": c.evidence_level(),
+                "version_from": c.version_from, "version_detail": c.version_detail,
+                "file": f.name, "sha256": f.sha256, "kind": f.kind, "class": f.classification,
+                "linked": f.linked, "license": f.license, "copyright": f.copyrights,
+                "license_from": c.license_from(), "cve_check": c.cve_check(),
+                "origin": c.origin(),
+            }));
+        }
+    }
+    Value::Array(rows)
+}
+
+/// What summary.md says, as data (scan.json): for scripts, CI and a GUI.
+pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Value {
+    let components: Vec<Value> = inventory
+        .components
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name, "version": c.version, "version_from": c.version_from,
+                "category": c.category, "evidence": c.evidence_level(), "files": c.files.len(),
+                "linked_bytes": c.linked_bytes, "license": c.shown_license(),
+                "license_from": c.license_from(), "cve_check": c.cve_check(), "commit": c.commit,
+                "origin": c.origin(),
+            })
+        })
+        .collect();
+    json!({
+        "format": "flashwarden-scan/1", "flashwarden": VERSION, "exit_code": code,
+        "product": inventory.product, "variant": inventory.variant,
+        "build_id": inventory.build_id, "build_id_from": inventory.build_id_from,
+        "elf_sha256": inventory.firmware_sha256,
+        "supplier": inventory.supplier, "contact": inventory.contact,
+        "license": inventory.license,
+        "components": components,
+        "strict_problems": problems, "incomplete": inventory.incomplete,
+        "warnings": inventory.warnings,
+    })
+}
+
+/// The options of `flashwarden library`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryOptions {
+    pub name: String,
+    pub folder: Option<PathBuf>,
+    pub evidence: Option<PathBuf>,
+    pub component: Option<String>,
+    pub folder_name: Vec<String>,
+    pub version: Option<String>,
+    pub supplier: Option<String>,
+    pub license: Option<String>,
+    pub source: Option<String>,
+    pub copied_on: Option<String>,
+    pub purl: Option<String>,
+    pub cpe: Option<String>,
+    pub replace: bool,
+    pub output: Option<PathBuf>,
+}
+
+/// What `flashwarden library` recorded.
+#[derive(Clone, Debug)]
+pub struct LibraryResult {
+    pub entry: libraries::Entry,
+    pub output: PathBuf,
+    pub files: usize,
+    pub added: usize,
+}
+
+fn entry_yaml(entry: &libraries::Entry) -> Yaml {
+    let s = |v: &Option<String>| v.clone().map(Yaml::Str).unwrap_or(Yaml::Null);
+    let mut items = vec![
+        (Yaml::Str("name".into()), Yaml::Str(entry.name.clone())),
+        (Yaml::Str("folders".into()), Yaml::List(entry.folders.iter().cloned().map(Yaml::Str).collect())),
+    ];
+    for (k, v) in [
+        ("version", &entry.version),
+        ("supplier", &entry.supplier),
+        ("license", &entry.license),
+        ("source", &entry.source),
+        ("copied_on", &entry.copied_on),
+        ("purl", &entry.purl),
+        ("cpe", &entry.cpe),
+    ] {
+        items.push((Yaml::Str(k.into()), s(v)));
+    }
+    let files = entry.files.iter().map(|(rel, values)| (Yaml::Str(rel.clone()), Yaml::List(values.iter().cloned().map(Yaml::Str).collect()))).collect();
+    items.push((Yaml::Str("files".into()), Yaml::Map(files)));
+    Yaml::Map(items)
+}
+
+/// Record a library you copy into projects, so any scan recognises it.
+/// Notes for the person (where it was written from) go to `notes`.
+pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<LibraryResult> {
+    if args.name.trim().is_empty() {
+        return Err(Error::msg("give the library a name"));
+    }
+    let (files, folders): (IndexMap<String, String>, Vec<String>) = match (&args.folder, &args.evidence) {
+        (Some(folder), _) => {
+            if !folder.is_dir() {
+                return Err(Error::msg(format!("not a folder: {}", folder.display())));
+            }
+            let folders = if args.folder_name.is_empty() { vec![util::name(&util::resolve(folder))] } else { args.folder_name.clone() };
+            (libraries::code_files(folder)?, folders)
+        }
+        (None, Some(evidence)) => {
+            let component = args.component.clone().unwrap_or_else(|| args.name.clone());
+            let text = util::read_text(evidence).map_err(|e| Error::io(evidence, e))?;
+            let rows: Value = serde_json::from_str(&text).map_err(|e| Error::msg(format!("{e}")))?;
+            let Some(rows) = rows.as_array() else {
+                return Err(Error::msg(format!("{}: not an evidence.json from flashwarden", evidence.display())));
+            };
+            let mut files = IndexMap::new();
+            for r in rows.iter().filter(|r| r.is_object()) {
+                let file = r.get("file").map(compiledb::py_str).unwrap_or_default();
+                let sha = r.get("sha256").and_then(Value::as_str).filter(|s| !s.is_empty());
+                if r.get("component").and_then(Value::as_str) == Some(component.as_str()) && !file.starts_with("external/") {
+                    if let Some(sha) = sha {
+                        files.insert(file, sha.to_string());
+                    }
+                }
+            }
+            if files.is_empty() {
+                let names: std::collections::BTreeSet<String> =
+                    rows.iter().filter(|r| r.is_object()).map(|r| r.get("component").map(compiledb::py_str).unwrap_or_else(|| "None".into())).collect();
+                return Err(Error::msg(format!(
+                    "no component '{component}' in {}; it has: {}",
+                    evidence.display(),
+                    names.into_iter().collect::<Vec<_>>().join(", ")
+                )));
+            }
+            let folders = if args.folder_name.is_empty() { vec![args.name.clone()] } else { args.folder_name.clone() };
+            (files, folders)
+        }
+        (None, None) => return Err(Error::msg("give --folder or --evidence")),
+    };
+    if files.is_empty() {
+        return Err(Error::msg("no source or header files found to record"));
+    }
+    let stem = regex::Regex::new(r"[^A-Za-z0-9._-]+").expect("pattern").replace_all(&args.name, "-").trim_matches(['.', '-']).to_string();
+    let stem = if stem.is_empty() { "library".to_string() } else { stem };
+    let (folder, old_folder) = libraries::active_config_dir();
+    let output = args.output.clone().unwrap_or_else(|| folder.join("libraries").join(format!("{stem}.yaml")));
+    if old_folder && args.output.is_none() {
+        notes.push(format!("Note: {}", libraries::legacy_folder_note(&folder)));
+    }
+    let mut entry = libraries::Entry { name: args.name.clone(), ..Default::default() };
+    let mut old_folders: Vec<String> = Vec::new();
+    let mut old_files: IndexMap<String, Vec<String>> = IndexMap::new();
+    if output.is_file() {
+        let found = libraries::load(std::slice::from_ref(&output))?;
+        if found.len() != 1 || found[0].name.to_lowercase() != args.name.to_lowercase() {
+            return Err(Error::msg(format!(
+                "{} describes {}, not {}; choose another file with -o",
+                output.display(),
+                found.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(", "),
+                args.name
+            )));
+        }
+        let lib = &found[0];
+        entry = libraries::Entry {
+            name: lib.name.clone(),
+            folders: Vec::new(),
+            version: lib.version.clone(),
+            supplier: lib.supplier.clone(),
+            license: lib.license.clone(),
+            source: lib.source.clone(),
+            copied_on: lib.copied_on.clone(),
+            purl: lib.purl.clone(),
+            cpe: lib.cpe.clone(),
+            files: IndexMap::new(),
+        };
+        old_folders = lib.folders.clone();
+        if !args.replace {
+            old_files = lib.files.clone();
+        }
+    }
+    for (slot, value) in [
+        (&mut entry.version, &args.version),
+        (&mut entry.supplier, &args.supplier),
+        (&mut entry.license, &args.license),
+        (&mut entry.source, &args.source),
+        (&mut entry.copied_on, &args.copied_on),
+        (&mut entry.purl, &args.purl),
+        (&mut entry.cpe, &args.cpe),
+    ] {
+        if value.is_some() {
+            *slot = value.clone();
+        }
+    }
+    let base_folders = if args.replace || !args.folder_name.is_empty() { Vec::new() } else { old_folders };
+    for f in base_folders.into_iter().chain(folders) {
+        if !entry.folders.contains(&f) {
+            entry.folders.push(f);
+        }
+    }
+    let mut merged = old_files;
+    let mut added = 0;
+    for (rel, value) in &files {
+        let list = merged.entry(rel.clone()).or_default();
+        if !list.contains(value) {
+            list.push(value.clone());
+            added += 1;
+        }
+    }
+    for values in merged.values_mut() {
+        values.sort();
+    }
+    entry.files = merged;
+    // Check it the way a scan will read it, before writing.
+    libraries::check_library(&entry_yaml(&entry), "library", &output)?;
+    libraries::write_library(&output, &entry)?;
+    Ok(LibraryResult { entry, output, files: files.len(), added })
+}
+
+/// The options of `flashwarden fingerprints`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FingerprintOptions {
+    /// KEY=DIR
+    pub repo: Vec<String>,
+    /// KEY=URL
+    pub url: Vec<String>,
+    pub git_ref: Option<String>,
+    pub output: PathBuf,
+}
+
+/// Make a fingerprint file from local git clones. Returns a line per library.
+pub fn make_fingerprints(args: &FingerprintOptions) -> Result<Vec<String>> {
+    let urls: IndexMap<String, String> = path_pairs(&args.url, "--url needs KEY=URL")?.into_iter().collect();
+    let mut packages = IndexMap::new();
+    let mut lines = Vec::new();
+    for entry in &args.repo {
+        let (key, folder) = entry.split_once('=').ok_or_else(|| Error::msg("--repo needs KEY=DIR"))?;
+        let package = fingerprints::build_package(Path::new(folder), key, urls.get(key).map(String::as_str), args.git_ref.as_deref().unwrap_or("HEAD"))?;
+        let releases: Vec<String> = package["releases"].as_object().map(|r| r.keys().cloned().collect()).unwrap_or_default();
+        lines.push(format!(
+            "{key}: {} commits, {} file versions, releases: {}",
+            package["commits"].as_array().map_or(0, Vec::len),
+            package["files"].as_array().map_or(0, Vec::len),
+            if releases.is_empty() { "none".to_string() } else { releases.join(", ") }
+        ));
+        packages.insert(key.to_string(), package);
+    }
+    fingerprints::write(&args.output, &packages)?;
+    Ok(lines)
+}

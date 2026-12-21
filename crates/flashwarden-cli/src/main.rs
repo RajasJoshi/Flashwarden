@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The `flashwarden` command.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand};
+use flashwarden::check::{self, CheckOptions, EXIT_ERROR};
+use flashwarden::commands::{self, FingerprintOptions, LibraryOptions, ScanOptions};
+use flashwarden::{validate, VERSION};
+
+#[derive(Parser)]
+#[command(
+    name = "flashwarden",
+    subcommand_required = false,
+    about = "Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware (STM32CubeIDE, Zephyr, Make and CMake builds)",
+    disable_version_flag = true,
+    infer_long_args = true
+)]
+struct Cli {
+    /// Show the version and exit
+    #[arg(long, action = ArgAction::SetTrue)]
+    version: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Scan a built project and write an SBOM
+    Scan(ScanArgs),
+    /// Make a fingerprint file from local git clones of libraries
+    Fingerprints(FingerprintArgs),
+    /// Record a library you copy into projects, so any scan recognises it
+    Library(LibraryArgs),
+    /// Build a CubeIDE, Make or CMake project, write its SBOM and check its code
+    #[command(
+        long_about = "Build, SBOM, SPDX check, compiler warnings, cppcheck (MISRA optional), clang-tidy, complexity, stack usage and licence policy. Exit codes: 0 passed, 1 could not run, 4 a check failed by the policy."
+    )]
+    Check(CheckArgs),
+    /// Check SPDX 3.0.1 files offline: the official JSON schema and references (and spdx-python-model, if installed)
+    Validate(ValidateArgs),
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("source").required(true).args(["cubeide", "zephyr", "make", "cmake"])))]
+struct ScanArgs {
+    /// STM32CubeIDE project folder (build it first)
+    #[arg(long, value_name = "DIR")]
+    cubeide: Option<PathBuf>,
+    /// Zephyr build folder (plain or sysbuild)
+    #[arg(long, value_name = "BUILD")]
+    zephyr: Option<PathBuf>,
+    /// Makefile project folder, built, with compile_commands.json (from bear, or from flashwarden check --make)
+    #[arg(long, value_name = "DIR")]
+    make: Option<PathBuf>,
+    /// CMake build folder, built with CMAKE_EXPORT_COMPILE_COMMANDS=ON
+    #[arg(long, value_name = "BUILD")]
+    cmake: Option<PathBuf>,
+    /// CubeIDE build configuration, e.g. Release
+    #[arg(long)]
+    config: Option<String>,
+    /// CubeIDE build folder, if not DIR/<config>; with --make, the folder with the objects, map and ELF, if not DIR
+    #[arg(long)]
+    build_dir: Option<PathBuf>,
+    /// With --make or --cmake: compile_commands.json, if not in the usual place
+    #[arg(long, value_name = "FILE")]
+    compile_commands: Option<PathBuf>,
+    /// With --make or --cmake: the linker map (default: found in the build folder)
+    #[arg(long, value_name = "FILE")]
+    map: Option<PathBuf>,
+    /// With --make or --cmake: the linked ELF image (default: next to the map)
+    #[arg(long, value_name = "FILE")]
+    elf: Option<PathBuf>,
+    /// flashwarden.yaml (default: in the project or application folder)
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    /// Your defaults (default: ~/.config/flashwarden/defaults.yaml, if it exists)
+    #[arg(long, value_name = "FILE")]
+    defaults: Option<PathBuf>,
+    /// Ignore your defaults.yaml and your library folder
+    #[arg(long)]
+    no_defaults: bool,
+    /// A library file or folder of them, e.g. one your team shares, used beside your own (repeatable)
+    #[arg(long, value_name = "PATH")]
+    libraries: Vec<PathBuf>,
+    /// Supplier of the firmware (overrides the yaml files)
+    #[arg(long)]
+    supplier: Option<String>,
+    /// Email or web address for the SBOM (overrides the yaml files)
+    #[arg(long)]
+    contact: Option<String>,
+    /// SPDX licence of your own code, e.g. LicenseRef-Proprietary (overrides the yaml files)
+    #[arg(long)]
+    license: Option<String>,
+    /// Rewrite paths recorded on another machine
+    #[arg(long, value_name = "OLD=NEW")]
+    path_map: Vec<String>,
+    /// Another file you ship, e.g. the signed binary (repeatable)
+    #[arg(long)]
+    image: Vec<PathBuf>,
+    /// Also list every source file in the SBOM (default: packages only)
+    #[arg(long)]
+    include_files: bool,
+    /// Exit 3 if a version is unknown, a file is unclassified or evidence is missing
+    #[arg(long)]
+    strict: bool,
+    /// Product variant name, e.g. eu-868 (overrides flashwarden.yaml)
+    #[arg(long)]
+    variant: Option<String>,
+    /// Your build ID, e.g. the CI run number (default: the ELF's GNU build ID, else its SHA-256)
+    #[arg(long)]
+    build_id: Option<String>,
+    /// Upstream fingerprints made with 'flashwarden fingerprints', used beside the bundled ones to infer versions of copied libraries (repeatable)
+    #[arg(long, value_name = "FILE")]
+    fingerprints: Vec<PathBuf>,
+    /// Do not compare copied libraries with upstream
+    #[arg(long)]
+    no_fingerprints: bool,
+    #[arg(short, long, default_value = "flashwarden-out")]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct FingerprintArgs {
+    /// Library key (as in the SBOM, e.g. freemodbus, libopencm3) and a local clone of its upstream repository (repeatable)
+    #[arg(long, required = true, value_name = "KEY=DIR")]
+    repo: Vec<String>,
+    /// Upstream address to record for a library
+    #[arg(long, value_name = "KEY=URL")]
+    url: Vec<String>,
+    /// Branch or commit to read
+    #[arg(long = "ref", default_value = "HEAD")]
+    git_ref: String,
+    /// File to write (.json.gz)
+    #[arg(short, long)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("where").required(true).args(["folder", "evidence"])))]
+struct LibraryArgs {
+    /// The library's name, e.g. c_lib
+    name: String,
+    /// Its folder in a project: every source and header file is hashed
+    #[arg(long, value_name = "DIR")]
+    folder: Option<PathBuf>,
+    /// evidence.json from a scan: the files of the component of that name (or --component) are recorded
+    #[arg(long, value_name = "FILE")]
+    evidence: Option<PathBuf>,
+    /// Component name in evidence.json, if not NAME
+    #[arg(long)]
+    component: Option<String>,
+    /// Folder name that marks the library (repeatable; default: the folder's name, or NAME with --evidence)
+    #[arg(long, value_name = "NAME")]
+    folder_name: Vec<String>,
+    #[arg(long)]
+    version: Option<String>,
+    #[arg(long)]
+    supplier: Option<String>,
+    /// SPDX licence, e.g. LicenseRef-Proprietary
+    #[arg(long)]
+    license: Option<String>,
+    /// Where it was copied from: a URL or text
+    #[arg(long)]
+    source: Option<String>,
+    /// When: YYYY, YYYY-MM or YYYY-MM-DD
+    #[arg(long)]
+    copied_on: Option<String>,
+    #[arg(long)]
+    purl: Option<String>,
+    #[arg(long)]
+    cpe: Option<String>,
+    /// Forget hashes recorded before (default: add these to them)
+    #[arg(long)]
+    replace: bool,
+    /// File to write (default: ~/.config/flashwarden/libraries/NAME.yaml)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("project").args(["cubeide", "make", "cmake"])))]
+struct CheckArgs {
+    /// STM32CubeIDE project folder (the default, with DIR here)
+    #[arg(long, value_name = "DIR")]
+    cubeide: Option<PathBuf>,
+    /// Makefile project: the folder where make builds the firmware
+    #[arg(long, value_name = "DIR")]
+    make: Option<PathBuf>,
+    /// CMake build folder; configured with --source if it is new
+    #[arg(long, value_name = "BUILD")]
+    cmake: Option<PathBuf>,
+    /// CubeIDE build configuration, e.g. Release
+    #[arg(long)]
+    config: Option<String>,
+    /// With --cmake: the folder with CMakeLists.txt, to configure a new build folder (the policy's build.cmake_args are added)
+    #[arg(long, value_name = "DIR")]
+    source: Option<PathBuf>,
+    /// With --make or --cmake: the goal or target to build (default: the default one)
+    #[arg(long)]
+    target: Option<String>,
+    /// With --make: compile_commands.json (e.g. from bear) instead of a dry run of make
+    #[arg(long, value_name = "FILE")]
+    compile_commands: Option<PathBuf>,
+    /// With --make: the folder with the objects, map and ELF, if not DIR
+    #[arg(long, value_name = "DIR")]
+    build_dir: Option<PathBuf>,
+    /// With --make or --cmake: the linker map, if it is not found
+    #[arg(long, value_name = "FILE")]
+    map: Option<PathBuf>,
+    /// With --make or --cmake: the ELF image, if it is not found
+    #[arg(long, value_name = "FILE")]
+    elf: Option<PathBuf>,
+    /// Policy file (default: flashwarden-check.yaml in the project, if there)
+    #[arg(long, value_name = "FILE")]
+    policy: Option<PathBuf>,
+    /// Build with make in this run (default, unless the policy says not)
+    #[arg(long, overrides_with = "no_build")]
+    build: bool,
+    /// Use the build already in the folder (e.g. from CubeIDE)
+    #[arg(long, overrides_with = "build")]
+    no_build: bool,
+    /// CubeIDE: replace absolute paths in the generated makefiles before building (e.g. your workspace path with the CI checkout); Make and CMake: map paths for the scan only; repeatable
+    #[arg(long, value_name = "OLD=NEW")]
+    path_map: Vec<String>,
+    /// Parallel jobs (default: CPUs)
+    #[arg(short, long)]
+    jobs: Option<usize>,
+    /// Findings to ignore: only findings not in it count as new
+    #[arg(long, value_name = "FILE")]
+    baseline: Option<PathBuf>,
+    /// Write this run's findings as a baseline
+    #[arg(long, value_name = "FILE")]
+    write_baseline: Option<PathBuf>,
+    /// Check only your code (default) or vendor code too
+    #[arg(long, value_parser = ["first-party", "all"])]
+    scope: Option<String>,
+    /// Leave out one check (repeatable)
+    #[arg(long, value_parser = ["cppcheck", "misra", "clang-tidy", "spdx"])]
+    skip: Vec<String>,
+    /// Fail when a check's tool is missing instead of skipping it (CI)
+    #[arg(long)]
+    require_tools: bool,
+    /// Build ID for the SBOM, e.g. the commit
+    #[arg(long)]
+    build_id: Option<String>,
+    /// Product variant for the SBOM
+    #[arg(long)]
+    variant: Option<String>,
+    /// Print GitHub annotations (default: when GITHUB_ACTIONS=true)
+    #[arg(long)]
+    github: bool,
+    /// Do not show the build output
+    #[arg(short, long)]
+    quiet: bool,
+    #[arg(short, long, default_value = "flashwarden-check")]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct ValidateArgs {
+    /// SPDX 3.0.1 JSON-LD files
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// Do not run spdx-python-model even if it is installed
+    #[arg(long)]
+    no_python: bool,
+}
+
+fn error(text: impl std::fmt::Display) -> ExitCode {
+    eprintln!("flashwarden: error: {text}");
+    ExitCode::from(EXIT_ERROR as u8)
+}
+
+fn scan(a: ScanArgs) -> ExitCode {
+    let options = ScanOptions {
+        cubeide: a.cubeide,
+        zephyr: a.zephyr,
+        make: a.make,
+        cmake: a.cmake,
+        config: a.config,
+        build_dir: a.build_dir,
+        compile_commands: a.compile_commands,
+        map: a.map,
+        elf: a.elf,
+        settings: a.settings,
+        defaults: a.defaults,
+        no_defaults: a.no_defaults,
+        libraries: a.libraries,
+        supplier: a.supplier,
+        contact: a.contact,
+        license: a.license,
+        path_map: a.path_map,
+        image: a.image,
+        include_files: a.include_files,
+        strict: a.strict,
+        variant: a.variant,
+        build_id: a.build_id,
+        fingerprints: a.fingerprints,
+        no_fingerprints: a.no_fingerprints,
+        output: Some(a.output),
+    };
+    match commands::run_scan(&options, false) {
+        Ok(records) => ExitCode::from(records.iter().map(|r| r.code).max().unwrap_or(0) as u8),
+        Err(e) => error(e),
+    }
+}
+
+fn library(a: LibraryArgs) -> ExitCode {
+    let options = LibraryOptions {
+        name: a.name,
+        folder: a.folder,
+        evidence: a.evidence,
+        component: a.component,
+        folder_name: a.folder_name,
+        version: a.version,
+        supplier: a.supplier,
+        license: a.license,
+        source: a.source,
+        copied_on: a.copied_on,
+        purl: a.purl,
+        cpe: a.cpe,
+        replace: a.replace,
+        output: a.output,
+    };
+    let mut notes = Vec::new();
+    let result = commands::record_library(&options, &mut notes);
+    for note in &notes {
+        eprintln!("{note}");
+    }
+    match result {
+        Err(e) => error(e),
+        Ok(r) => {
+            println!("{}: recorded {} file(s), {} new hash(es); folder names: {}", r.entry.name, r.files, r.added, r.entry.folders.join(", "));
+            println!("Wrote {}", r.output.display());
+            if r.entry.version.is_none() && r.entry.source.is_none() {
+                println!("Add 'source' and 'copied_on' (or 'version') to it, so scans can say where the library came from.");
+            }
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn fingerprints(a: FingerprintArgs) -> ExitCode {
+    let options = FingerprintOptions { repo: a.repo, url: a.url, git_ref: Some(a.git_ref), output: a.output.clone() };
+    match commands::make_fingerprints(&options) {
+        Err(e) => error(e),
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            println!("Wrote {}; use it with: flashwarden scan --fingerprints {} ...", a.output.display(), a.output.display());
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn run_check(a: CheckArgs) -> ExitCode {
+    let kind = if a.make.is_some() {
+        "make"
+    } else if a.cmake.is_some() {
+        "cmake"
+    } else {
+        "cubeide"
+    };
+    let project = a.make.clone().or(a.cmake.clone()).or(a.cubeide.clone()).unwrap_or_else(|| PathBuf::from("."));
+    let given: Vec<&str> = [
+        ("--source", a.source.is_some()),
+        ("--target", a.target.is_some()),
+        ("--compile-commands", a.compile_commands.is_some()),
+        ("--build-dir", a.build_dir.is_some()),
+        ("--map", a.map.is_some()),
+        ("--elf", a.elf.is_some()),
+    ]
+    .iter()
+    .filter(|(_, set)| *set)
+    .map(|(n, _)| *n)
+    .collect();
+    if kind == "cubeide" && !given.is_empty() {
+        return error(format!("{}: only with --make or --cmake", given.join(", ")));
+    }
+    if kind != "cmake" && a.source.is_some() {
+        return error("--source: only with --cmake");
+    }
+    if kind == "cmake" && (a.compile_commands.is_some() || a.build_dir.is_some()) {
+        return error("--compile-commands and --build-dir: only with --make");
+    }
+    let options = CheckOptions {
+        kind: kind.into(),
+        project,
+        output: a.output.clone(),
+        config: a.config,
+        policy: a.policy,
+        build: if a.build {
+            Some(true)
+        } else if a.no_build {
+            Some(false)
+        } else {
+            None
+        },
+        path_map: a.path_map,
+        jobs: a.jobs,
+        baseline: a.baseline,
+        write_baseline: a.write_baseline,
+        build_id: a.build_id,
+        variant: a.variant,
+        skip: a.skip,
+        require_tools: a.require_tools,
+        echo: !a.quiet,
+        github: if a.github { Some(true) } else { None },
+        scope: a.scope,
+        source: a.source,
+        compile_commands: a.compile_commands,
+        target: a.target,
+        build_dir: a.build_dir,
+        map: a.map,
+        elf: a.elf,
+    };
+    match check::check(&options) {
+        Err(e) => error(e),
+        Ok(result) => {
+            let report = std::fs::read_to_string(a.output.join("report.md")).unwrap_or_default();
+            println!("{report}");
+            println!("Wrote {}, report.json and findings.sarif in {}", a.output.join("report.md").display(), a.output.display());
+            ExitCode::from(result.exit_code as u8)
+        }
+    }
+}
+
+fn run_validate(a: ValidateArgs) -> ExitCode {
+    let mut failed = false;
+    for file in &a.files {
+        let report = validate::check_file(file, !a.no_python);
+        let checks = format!("SPDX 3.0.1 JSON schema and references{}", if report.python_model.is_some() { ", spdx-python-model" } else { "" });
+        if report.problems.is_empty() {
+            println!("{}: ok ({checks})", file.display());
+        } else {
+            failed = true;
+            println!("{}: {} problem(s) ({checks})", file.display(), report.problems.len());
+            for p in &report.problems {
+                println!("  - {p}");
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.version {
+        println!("{VERSION}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(command) = cli.command else {
+        eprintln!("flashwarden: error: give a command: scan, check, library, fingerprints or validate (see --help)");
+        return ExitCode::from(2);
+    };
+    match command {
+        Command::Scan(a) => scan(a),
+        Command::Fingerprints(a) => fingerprints(a),
+        Command::Library(a) => library(a),
+        Command::Check(a) => run_check(a),
+        Command::Validate(a) => run_validate(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn command_line_is_well_formed() {
+        Cli::command().debug_assert();
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(Cli::try_parse_from(["flashwarden", "scan", "--cubeide", "a", "--zephyr", "b"]).is_err());
+        assert!(Cli::try_parse_from(["flashwarden", "scan", "--cube", "a"]).is_ok());
+    }
+}

@@ -2,6 +2,41 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.5.0 (2026-12-20)
+
+Flashwarden is now written in Rust and ships as one static binary. What it
+does is unchanged: the commands, options, exit codes, settings files, the
+GitHub Action's inputs and every file it writes are those of 0.4.0, and CI
+runs each scan and check of the tests with both versions and compares their
+output files. The version goes to 0.5.0 because installing and calling it
+from Python is gone; the 0.4.x plans (library handling, ST supplier SBOMs)
+move to 0.5.x and CycloneDX to 0.6.0.
+
+- Rust workspace: `crates/flashwarden` (the library, with a JSON API for
+  programs such as a GUI: `api::scan_json`, `api::check_json`,
+  `api::validate`) and `crates/flashwarden-cli` (the `flashwarden` command).
+- The SPDX check uses the official SPDX 3.0.1 JSON schema, bundled in the
+  binary, and checks that every reference points to an element. It needs
+  no network and no Python; spdx-python-model still runs as well where it is
+  installed for `python3`. `report.json` lists `spdx-json-schema` under
+  `tools`, and the check's detail line names what ran.
+- The tests are ported to Rust (`cargo test`); they build the same made-up
+  projects as before, and with `FLASHWARDEN_REFERENCE` set they also run
+  another flashwarden and compare its files.
+- New `flashwarden validate FILE...`: the same SPDX check on any SPDX 3.0.1
+  JSON-LD file.
+- Releases: static binaries for x86_64 and aarch64 Linux
+  (`flashwarden-VERSION-ARCH-linux.tar.gz`), `.deb` packages for amd64 and
+  arm64, and the Arch package and PKGBUILD, all made from those binaries.
+  No wheel or sdist any more.
+- The GitHub Action downloads the release binary for its version and checks
+  it against the release's `SHA256SUMS`, or builds it with cargo when there
+  is no release for it (new input `install`: `auto`, `release` or `source`).
+  `python-version` is accepted but no longer used.
+- Removed: the Python package, `pyproject.toml`, the Python tests,
+  `tools/check_spdx.py` (use `flashwarden validate`) and
+  `tools/simulate_build.py`.
+
 ## 0.4.0 (2026-12-20)
 
 Make and CMake projects: the SBOM and the firmware check now work for

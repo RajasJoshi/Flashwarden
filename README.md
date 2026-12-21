@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/RajasJoshi/flashwarden/actions/workflows/ci.yml/badge.svg)](https://github.com/RajasJoshi/flashwarden/actions/workflows/ci.yml)
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
-![Python 3.10 to 3.14](https://img.shields.io/badge/python-3.10%20to%203.14-blue.svg)
+![Rust, one static binary](https://img.shields.io/badge/rust-static%20binary-blue.svg)
 
 Firmware SBOM and security tooling for microcontrollers.
 
@@ -22,30 +22,34 @@ Flashwarden was called MCUSBOM up to 0.3.4; see [Coming from MCUSBOM](#coming-fr
 
 ## Install
 
-Flashwarden needs Python 3.10 or later. With [pipx](https://pipx.pypa.io):
-
-```sh
-pipx install "flashwarden[check] @ git+https://github.com/RajasJoshi/flashwarden@v0.4.0"
-```
-
-`[check]` adds spdx-python-model for the SPDX check in `flashwarden check`;
-leave it out if you only scan. Or download a file from the
+Flashwarden is one static binary for Linux (x86_64 and aarch64) with nothing
+else to install. Download a file from the
 [releases page](https://github.com/RajasJoshi/flashwarden/releases):
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.4.0-py3-none-any.whl` | `pipx install "./flashwarden-0.4.0-py3-none-any.whl[check]"` |
-| `flashwarden_0.4.0_all.deb` (Debian 12+, Ubuntu 22.04+) | `sudo apt install ./flashwarden_0.4.0_all.deb` |
-| `flashwarden-0.4.0-1-any.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.4.0-1-any.pkg.tar.zst` |
-| `PKGBUILD` (Arch Linux, built on your machine) | `makepkg -si` in a folder with only that file |
+| `flashwarden-0.5.0-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.5.0_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.5.0_amd64.deb` |
+| `flashwarden-0.5.0-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.5.0-1-x86_64.pkg.tar.zst` |
+| `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
-The .deb and Arch packages install `/usr/bin/flashwarden` with the SPDX check
-included; the tools `flashwarden check` runs are suggested dependencies
-(`make`, the Arm GNU toolchain, `cppcheck`, `clang-tidy`/`clang`). Each
-release lists its files' SHA-256 in `SHA256SUMS`, and their build provenance
-can be checked with `gh attestation verify FILE --repo RajasJoshi/flashwarden`.
-From a clone, run `pipx install --force ".[check]"` (`--force` replaces an
-earlier install). Flashwarden is not on PyPI or the AUR yet.
+The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
+`flashwarden check` runs are suggested dependencies (`make`, the Arm GNU
+toolchain, `cppcheck`, `clang-tidy`/`clang`). Each release lists its files'
+SHA-256 in `SHA256SUMS`, and their build provenance can be checked with
+`gh attestation verify FILE --repo RajasJoshi/flashwarden`.
+
+To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
+Arch `sudo pacman -S rustup` and `rustup default stable`):
+
+```sh
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.5.0 flashwarden-cli
+```
+
+or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
+`flashwarden` in `~/.cargo/bin`. Flashwarden is not on crates.io or the AUR
+yet. Up to 0.4.0 Flashwarden was a Python package; see
+[Coming from 0.4 (Python)](#coming-from-04-python).
 
 ## Use
 
@@ -137,7 +141,9 @@ STM32CubeIDE, Make or CMake project:
    file is compiled again, so GCC's warnings and `-fstack-usage` data are
    collected.
 2. **SBOM**: the same scan as `flashwarden scan`, into `sbom/`.
-3. **SPDX check** of the SBOM with the SPDX 3.0.1 model (offline).
+3. **SPDX check** of the SBOM against the official SPDX 3.0.1 JSON schema,
+   bundled in Flashwarden, and its references (offline). Where the Python
+   package spdx-python-model is installed, it checks the SBOM too.
 4. **Licences** of third-party components in the image against your deny and
    review lists.
 5. **Code checks on the files the build compiled**, by default only your own
@@ -174,14 +180,14 @@ It writes `flashwarden-check/` (`-o` changes it): `report.md`, `report.json`,
 reasons are at the top of `report.md`), `1` error.
 
 Tools: `make` (and `cmake` for CMake projects) and `arm-none-eabi-gcc` (with newlib) to build; `cppcheck`,
-`clang-tidy` and spdx-python-model for the checks. A missing check tool is
+`clang-tidy` for the checks. A missing check tool is
 skipped with a note; `--require-tools` fails instead (CI does this). On Arch:
 `sudo pacman -S make arm-none-eabi-gcc arm-none-eabi-newlib cppcheck clang`.
 
 **What fails** is set in `flashwarden-check.yaml` in the project folder (next
 to `.cproject`, the Makefile or `CMakeLists.txt`); every
 key is in [`flashwarden-check.example.yaml`](flashwarden-check.example.yaml).
-By default a failed build, an incomplete SBOM, an SBOM the SPDX model rejects,
+By default a failed build, an incomplete SBOM, an SBOM that fails the SPDX 3.0.1 check,
 a denied licence and new cppcheck errors fail the check; everything else is
 reported. **Existing findings** need not block you: run once with
 `--write-baseline flashwarden-baseline.json`, commit the file and set
@@ -220,7 +226,10 @@ This repository is also a GitHub Action. Copy
 into your firmware repository and pin it to a release commit. The action
 installs the Arm toolchain (`arm-toolchain`, default `14.3.Rel1`, through
 carlosperate/arm-none-eabi-gcc-action, or `apt` for Ubuntu's GCC 13), make,
-cppcheck, clang-tidy and Flashwarden, runs the check, puts `report.md` in the
+cppcheck, clang-tidy and Flashwarden (`install`: by default the static binary
+of the action's version from its GitHub release, checked against the
+release's `SHA256SUMS`; built with cargo from the action's checkout when
+there is no release for it, or always with `install: source`), runs the check, puts `report.md` in the
 job summary, adds findings as annotations on the changed lines and uploads the
 reports and the SBOM as the `flashwarden-check` artifact. `evidence.json` is
 left out of the artifact (it lists your files and hashes) unless
@@ -229,7 +238,8 @@ scanning. Inputs: `build-system` (`cubeide`, `make` or `cmake`), `project`
 (the project folder, or the CMake build folder), `source` (CMake: the folder
 with `CMakeLists.txt`), `target`, `config`, `policy`, `path-map`, `baseline`,
 `build-id`, `arm-toolchain`, `output`, `artifact-name`, `upload-evidence`,
-`sarif`, `fail`; outputs: `result`, `exit-code`, `sbom`, `report`. For
+`sarif`, `fail`, `install`; `python-version` is still accepted but no longer
+used. Outputs: `result`, `exit-code`, `sbom`, `report`. For
 CMake it also installs `cmake` and Ninja. A Make or CMake project needs no
 generated files in git: the workflow builds it from its own Makefile or
 `CMakeLists.txt`:
@@ -249,20 +259,31 @@ characters) and SHA-256 repositories (`git init --object-format=sha256`, 64
 characters) both work; the version comes from `git describe --tags --always`.
 In CI, check out with `fetch-depth: 0` so tags are there.
 
-### From Python
+### From a program
 
-For scripts, or a GUI later, `flashwarden.api` runs the same code and returns
-plain dicts:
+For scripts, or a GUI later, the `flashwarden` library crate runs the same
+code and returns JSON (`serde_json::Value`); its `*_json` functions take the
+options as JSON too, so a Tauri or other front end can pass them through:
 
-```python
-from flashwarden import api
-report = api.check("path/to/project", output="check-out")   # report.json content
-report = api.check("build", kind="cmake", source=".", output="check-out")
-print(report["passed"], [s["name"] + ": " + s["status"] for s in report["steps"]])
-sbom = api.scan(cubeide="path/to/project", config="Release", output="out")
-sbom = api.scan(cmake="path/to/build", output="out")              # or make="path/to/project"
-print(sbom["code"], sbom["results"][0]["components"])          # scan.json content
+```rust
+use flashwarden::api;
+let report = api::check_json(r#"{"project": "path/to/project", "output": "check-out"}"#);
+let report = api::check_json(r#"{"kind": "cmake", "project": "build", "source": ".", "output": "check-out"}"#);
+let sbom = api::scan_json(r#"{"cubeide": "path/to/project", "config": "Release", "output": "out"}"#);
+let sbom = api::scan_json(r#"{"cmake": "path/to/build", "output": "out"}"#);   // or "make": "path/to/project"
+let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 ```
+
+`check` returns what `report.json` holds and `scan` returns
+`{"code": 0|2|3, "results": [scan.json, ...]}`; an error comes back as
+`{"error": "..."}`. The option names are the command line's long options
+with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
+`api::scan()` and `api::check()` take the same options as Rust structs
+(`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.5.0" }`.
+
+`flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
+way the check does (exit code 1 if one fails).
 
 `flashwarden scan` now also writes `scan.json` (format `flashwarden-scan/1`):
 the components with versions, licences and where each came from.
@@ -568,11 +589,38 @@ library Flashwarden knows.
   cannot be told apart in the linker map: their bytes are not counted, with a
   warning.
 
+## Coming from 0.4 (Python)
+
+0.5.0 is the same tool rewritten in Rust: one static binary, no Python. The
+commands, their options and exit codes, the settings files
+(`flashwarden.yaml`, `flashwarden-check.yaml`, `~/.config/flashwarden/`), the
+GitHub Action's inputs and outputs and the files written (`firmware.spdx.json`,
+`evidence.json`, `scan.json`, `summary.md`, `report.json`, `report.md`,
+`findings.sarif`) are the same; the tests compare them with 0.4.0's, file by
+file. What changed:
+
+- The SPDX check uses the official SPDX 3.0.1 JSON schema, bundled in the
+  binary, and checks that every reference in the document points to an
+  element. spdx-python-model is no longer needed; where it is installed for
+  `python3`, it runs as well. `report.json` names `spdx-json-schema` (and
+  `spdx-python-model`, when it ran) under `tools`.
+- The Python API (`flashwarden.api`) is gone; programs use the Rust library
+  or its JSON functions instead (see [From a program](#from-a-program)).
+- New: `flashwarden validate FILE...`.
+
+To move over from pipx:
+
+```fish
+pipx uninstall flashwarden
+# then install a release file as above, for example on Arch:
+sudo pacman -U flashwarden-0.5.0-1-x86_64.pkg.tar.zst
+```
+
 ## Coming from MCUSBOM
 
 0.3.5 renamed the tool; nothing else changed. The command is `flashwarden`
-(`flashwarden scan`, `flashwarden library`, `flashwarden fingerprints`), the
-Python package is `flashwarden` and the default output folder is
+(`flashwarden scan`, `flashwarden library`, `flashwarden fingerprints`) and
+the default output folder is
 `flashwarden-out`. The old names are still read for now:
 
 | New | Old, still read | When the old one is used |
@@ -585,8 +633,7 @@ Each time an old file or folder is used, `summary.md` says so under Warnings.
 `evidence.json` and library files have not changed. To move over:
 
 ```fish
-pipx uninstall mcusbom
-pipx install git+https://github.com/RajasJoshi/flashwarden@v0.4.0
+pipx uninstall mcusbom      # then install Flashwarden as above
 mv ~/.config/mcusbom ~/.config/flashwarden    # if you made one
 mv mcusbom.yaml flashwarden.yaml               # in each project that has one
 ```
@@ -600,14 +647,19 @@ Please report security problems in Flashwarden privately, as
 ## Test
 
 ```sh
-pip install -e '.[test]'    # in a virtual environment
-pytest                      # end-to-end tests need arm-none-eabi-gcc (one also -ar);
+cargo test                  # end-to-end tests need arm-none-eabi-gcc (one also -ar);
                             # check tests also make, cppcheck and clang-tidy;
                             # Make and CMake tests make, cmake and ninja
-packaging/deb/build-deb.sh dist/*.whl spdx_python_model-0.0.6-py3-none-any.whl dist/
-packaging/arch/build-arch.sh dist/flashwarden-*.tar.gz dist/   # needs docker
-python tools/check_spdx.py out/firmware.spdx.json   # needs spdx-python-model
-spdx3-validate --json out/firmware.spdx.json        # full validation, needs spdx.org
+cargo fmt --all --check && cargo clippy --all-targets -- -D warnings
+FLASHWARDEN_REFERENCE=/path/to/flashwarden-0.4.0 cargo test -p flashwarden-cli   # compare with the Python release
+cargo build --release --target x86_64-unknown-linux-musl -p flashwarden-cli      # the static binary
+packaging/release/make-tarball.sh target/x86_64-unknown-linux-musl/release/flashwarden x86_64 dist/
+packaging/deb/build-deb.sh target/x86_64-unknown-linux-musl/release/flashwarden amd64 dist/
+packaging/arch/build-arch.sh dist/flashwarden-*-x86_64-linux.tar.gz dist/flashwarden-*-aarch64-linux.tar.gz dist/   # needs docker
+flashwarden validate out/firmware.spdx.json         # SPDX 3.0.1 schema and references, offline
+spdx3-validate --json out/firmware.spdx.json        # full validation with SHACL, needs spdx.org
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the comparison with 0.4.0.
 
 Licence: Apache-2.0.

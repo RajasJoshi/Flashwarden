@@ -4,7 +4,7 @@
 
 ## Checks
 
-- [ ] `python -m pytest` passes, with `arm-none-eabi-gcc` and `spdx-python-model` installed
+- [ ] `cargo test` passes, with `arm-none-eabi-gcc` installed, and `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` are clean
 - [ ] New behaviour has a test
 - [ ] `CHANGELOG.md` has an entry under the next version
 - [ ] No firmware, file names or data that aren't yours to share

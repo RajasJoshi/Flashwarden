@@ -56,9 +56,15 @@ inputs:
   fail:
     description: Fail the job when the check fails
     default: "true"
+  install:
+    description: >-
+      How to get Flashwarden: release (this version's static binary from the
+      GitHub release, checked against its SHA256SUMS), source (built from the
+      action's own checkout with cargo) or auto (release, else source)
+    default: auto
   python-version:
-    default: "3.13"
-    description: Python used to run Flashwarden
+    default: ""
+    description: No longer used (Flashwarden is a single binary since 0.5.0); kept so older workflows still run
 
 outputs:
   result:
@@ -77,9 +83,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-      with:
-        python-version: ${{ inputs.python-version }}
     - name: Install the Arm GNU toolchain
       if: inputs.arm-toolchain != 'apt'
       uses: carlosperate/arm-none-eabi-gcc-action@510830b176bac0a840d261f863842d4bd5b79689 # v1.15.0
@@ -102,9 +105,42 @@ runs:
         sudo apt-get install -y -q --no-install-recommends "${packages[@]}"
     - name: Install Flashwarden
       shell: bash
+      env:
+        INSTALL: ${{ inputs.install }}
+        REPOSITORY: ${{ github.action_repository || 'RajasJoshi/flashwarden' }}
       run: |
-        python -m venv "$RUNNER_TEMP/flashwarden-venv"
-        "$RUNNER_TEMP/flashwarden-venv/bin/pip" install -q "${GITHUB_ACTION_PATH}[check]"
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$GITHUB_ACTION_PATH/Cargo.toml" | head -n 1)
+        bin="$RUNNER_TEMP/flashwarden-bin"
+        mkdir -p "$bin"
+        case $(uname -m) in
+          x86_64) arch=x86_64 ;;
+          aarch64|arm64) arch=aarch64 ;;
+          *) arch=$(uname -m) ;;
+        esac
+        from_release() {
+          local name="flashwarden-$version-$arch-linux.tar.gz"
+          local url="https://github.com/$REPOSITORY/releases/download/v$version"
+          local dir="$RUNNER_TEMP/flashwarden-download"
+          rm -rf "$dir" && mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/$name" "$url/$name" &&
+            curl -fsSL --retry 3 -o "$dir/SHA256SUMS" "$url/SHA256SUMS" &&
+            (cd "$dir" && grep " $name\$" SHA256SUMS | sha256sum -c --strict -) &&
+            tar -xzf "$dir/$name" -C "$dir" &&
+            install -m 0755 "$dir/flashwarden-$version-$arch-linux/flashwarden" "$bin/flashwarden"
+        }
+        from_source() {
+          cargo build --release --locked -p flashwarden-cli \
+            --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --target-dir "$RUNNER_TEMP/flashwarden-target"
+          install -m 0755 "$RUNNER_TEMP/flashwarden-target/release/flashwarden" "$bin/flashwarden"
+        }
+        case $INSTALL in
+          release) from_release ;;
+          source) from_source ;;
+          auto) from_release 2>/dev/null || { echo "No release binary for $version ($arch); building it"; from_source; } ;;
+          *) echo "::error::install must be auto, release or source"; exit 1 ;;
+        esac
+        echo "$bin" >> "$GITHUB_PATH"
+        "$bin/flashwarden" --version
     - name: Run the check
       id: check
       shell: bash
@@ -137,7 +173,7 @@ runs:
           [ -n "$line" ] && args+=(--path-map "$line")
         done <<< "$PATH_MAP"
         set +e
-        "$RUNNER_TEMP/flashwarden-venv/bin/flashwarden" "${args[@]}" > "$RUNNER_TEMP/flashwarden-check.log"
+        "$RUNNER_TEMP/flashwarden-bin/flashwarden" "${args[@]}" > "$RUNNER_TEMP/flashwarden-check.log"
         code=$?
         set -e
         grep '^::' "$RUNNER_TEMP/flashwarden-check.log" || true

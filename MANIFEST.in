@@ -1,8 +1,0 @@
-include CHANGELOG.md CONTRIBUTING.md SECURITY.md
-include defaults.example.yaml flashwarden.example.yaml library.example.yaml
-recursive-include tests *.py
-recursive-include tools *.py
-include action.yml flashwarden-check.example.yaml
-recursive-include examples *
-recursive-include packaging *
-global-exclude __pycache__ *.py[cod]

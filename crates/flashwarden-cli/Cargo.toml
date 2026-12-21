@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "flashwarden-cli"
+description = "Command line for Flashwarden: firmware SBOMs (SPDX 3.0.1) and code checks for microcontroller builds"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "flashwarden"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+flashwarden = { path = "../flashwarden", version = "0.5.0" }
+
+[dev-dependencies]
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tempfile = "3"
