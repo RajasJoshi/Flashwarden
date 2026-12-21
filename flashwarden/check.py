@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""`flashwarden check`: build a CubeIDE project, write its SBOM and check its code.
+"""`flashwarden check`: build a CubeIDE, Make or CMake project, write its SBOM
+and check its code.
 
 The same steps run in CI (the GitHub action calls this command) and on your
 own machine. The result is a report (report.md, report.json, findings.sarif)
@@ -18,10 +19,11 @@ from pathlib import Path
 
 import yaml
 
-from . import __version__, cubeide, quality
+from . import __version__, compiledb, cubeide, quality
 from .quality import Finding
 
 POLICY_NAME = "flashwarden-check.yaml"
+BUILD_SYSTEMS = ("cubeide", "make", "cmake")
 EXIT_PASSED, EXIT_ERROR, EXIT_FAILED = 0, 1, 4
 
 # Every key a policy may set, with its default. What fails the check by default:
@@ -33,6 +35,8 @@ DEFAULT_POLICY = {
         "run": True,            # build in this run (false: use the build that is there)
         "jobs": None,           # parallel jobs; default: number of CPUs
         "path_map": [],         # OLD=NEW for absolute paths in the generated makefiles
+        "target": None,         # Make goal or CMake target (default: the default one)
+        "cmake_args": [],       # options for configuring a new CMake build folder
     },
     "scope": "first-party",     # code checked: first-party (yours) or all (with vendor code)
     "exclude": [],              # glob patterns, relative to the project, never checked
@@ -95,6 +99,8 @@ def load_policy(path: Path | None) -> dict:
             raise ValueError(f"{path.name}: fail_on.{key} must be a number or null")
     if policy["scope"] not in ("first-party", "all"):
         raise ValueError(f"{path.name}: scope must be first-party or all")
+    if not isinstance(policy["build"]["cmake_args"], list):
+        raise ValueError(f"{path.name}: build.cmake_args must be a list")
     for key in ("deny", "review"):
         if not isinstance(policy["licences"][key], list):
             raise ValueError(f"{path.name}: licences.{key} must be a list")
@@ -155,16 +161,26 @@ def check(project: Path, output: Path, config: str | None = None, policy_file: P
           baseline: Path | None = None, write_baseline: Path | None = None,
           build_id: str | None = None, variant: str | None = None, skip: list[str] = (),
           require_tools: bool = False, echo: bool = True, github: bool | None = None,
-          scope: str | None = None) -> CheckResult:
+          scope: str | None = None, kind: str = "cubeide", source: Path | None = None,
+          compile_commands: Path | None = None, target: str | None = None,
+          build_dir: Path | None = None, map_file: Path | None = None,
+          elf: Path | None = None) -> CheckResult:
     """Run the whole check and write its files. For scripts and a GUI: returns
-    the result; result.to_dict() is what report.json holds."""
+    the result; result.to_dict() is what report.json holds.
+
+    kind: cubeide (project: the folder with .cproject), make (project: the
+    folder where make runs) or cmake (project: the build folder; source: the
+    folder with CMakeLists.txt, needed only to configure a new build folder)."""
+    if kind not in BUILD_SYSTEMS:
+        raise ValueError(f"unknown build system {kind!r} (known: {', '.join(BUILD_SYSTEMS)})")
     project = project.resolve()
     output = output.resolve()
-    if policy_file is None and (project / POLICY_NAME).is_file():
-        policy_file = project / POLICY_NAME
+    home = _source_folder(kind, project, source)
+    if policy_file is None and (home / POLICY_NAME).is_file():
+        policy_file = home / POLICY_NAME
     policy = load_policy(policy_file)
     config = config or policy["config"]
-    result = CheckResult(str(project), config)
+    result = CheckResult(str(home), config if kind == "cubeide" else None)
     if policy_file:
         result.notes.append(f"policy: {policy_file}")
     else:
@@ -180,91 +196,41 @@ def check(project: Path, output: Path, config: str | None = None, policy_file: P
         raise ValueError("path maps need OLD=NEW")
     pairs = [tuple(m.split("=", 1)) for m in maps]
     run_build = policy["build"]["run"] if build is None else build
+    target = target or policy["build"]["target"]
     baseline = baseline or (Path(policy["baseline"]) if policy["baseline"] else None)
     github = os.environ.get("GITHUB_ACTIONS") == "true" if github is None else github
-    root = _repo_root(project)
+    root = _repo_root(home)
     result.root = str(root)
-
-    if not (project / ".cproject").is_file():
-        raise ValueError(f"{project} has no .cproject, so it is not a CubeIDE project")
-    config = cubeide.pick_configuration(project, config)
-    result.config = config
-    build_dir = project / config
-    if not (build_dir / "makefile").is_file():
-        raise ValueError(f"no makefile in {build_dir}: build the project in CubeIDE once and "
-                         f"commit the generated files in {config}/ (see the README)")
-    make = shutil.which("make")
-    if not make:
-        raise ValueError("make is not installed")
-
     env = dict(os.environ)
-    tools_dir = work / "bin"
-    result.notes += quality.compiler_wrapper(tools_dir, ["arm-none-eabi-gcc", "arm-none-eabi-g++"],
-                                             env.get("PATH", ""))
-    if tools_dir.is_dir():
-        env["PATH"] = f"{tools_dir}{os.pathsep}{env.get('PATH', '')}"
-    gcc = shutil.which("arm-none-eabi-gcc", path=env["PATH"])
-    result.tools["gcc"] = quality.tool_version([gcc, "--version"]) if gcc else None
-
-    # 1. Build.
     originals: dict[Path, bytes] = {}
-    step = result.step("build")
-    if run_build:
-        if pairs:
-            changed = quality.rewrite_paths(build_dir, pairs, originals)
-            result.notes.append(f"path map applied to {changed} generated build file(s) "
-                                "for this run; they were put back afterwards")
-        missing = quality.missing_build_inputs(build_dir)
-        guessed = quality.guess_path_map(missing, project) if missing else []
-        if guessed:
-            changed = quality.rewrite_paths(build_dir, guessed, originals)
-            pairs += guessed
-            result.notes.append("the makefile named paths from another computer; mapped "
-                                + ", ".join(f"{o} to {n}" for o, n in guessed)
-                                + f" in {changed} file(s) for this run (--path-map sets it)")
-            missing = quality.missing_build_inputs(build_dir)
-        if missing:
-            step.status, step.detail = "failed", "the makefile names files that are not here"
-            step.fails.append("the generated makefile names absolute paths that do not exist "
-                              "here: " + ", ".join(missing[:5])
-                              + ("" if len(missing) <= 5 else f" and {len(missing) - 5} more")
-                              + "; give --path-map OLD=NEW (OLD: your workspace path)")
-        elif not gcc:
-            step.status = "failed"
-            step.fails.append("arm-none-eabi-gcc not found")
-        else:
-            log = output / "build.log"
-            code = quality.run_logged([make, "-B", f"-j{jobs}", "all"], build_dir, env, log,
-                                      echo)
-            result.outputs["build_log"] = str(log)
-            warnings = quality.compiler_findings(log.read_text("utf-8", "replace"), build_dir)
-            result.findings += warnings
-            if code != 0:
-                step.status, step.detail = "failed", f"make exited with code {code}"
-                step.fails.append(f"the build failed (make exit code {code}); see build.log")
-            else:
-                step.status = "passed"
-                step.detail = f"make -B -j{jobs} all in {config}/"
+
+    # 1. Build and 2. compile commands.
+    if kind == "cubeide":
+        prepared = _build_cubeide(result, project, config, pairs, run_build, jobs, output,
+                                  work, env, echo, originals)
     else:
-        step.detail = "not run: the build already in the folder was used"
-        result.notes.append("no build in this run, so no compiler warnings were collected")
-    if step.status == "failed":
+        if config and kind == "make":
+            result.notes.append("--config is for CubeIDE projects; not used for a Make project")
+        prepared = _build_gnu(result, policy, kind, project, home, run_build, jobs, target,
+                              output, env, echo, compile_commands, build_dir)
+    if prepared is None:
         quality.restore_files(originals)
         return _finish(result, policy, output, baseline, write_baseline, github, root)
-
-    # 2. Compile commands.
-    try:
-        commands = quality.compile_commands(build_dir, env, make)
-    except ValueError as error:
-        commands = []
-        result.notes.append(str(error))
+    build_dir, commands, gcc, scan_source = prepared
+    if kind != "cubeide":
+        scan_source += [*(["--map", str(map_file)] if map_file else []),
+                        *(["--elf", str(elf)] if elf else [])]
     (output / "compile_commands.json").write_text(
         json.dumps([c.to_dict() for c in commands], indent=1), "utf-8")
     result.outputs["compile_commands"] = str(output / "compile_commands.json")
+    if gcc is None and commands:
+        gcc = shutil.which(commands[0].arguments[0], path=env.get("PATH"))
+    if gcc and not result.tools.get("gcc"):
+        result.tools["gcc"] = quality.tool_version([gcc, "--version"])
 
     # 3. SBOM.
     try:
-        in_scope = _sbom(result, policy, project, config, output / "sbom", pairs, build_id,
+        in_scope = _sbom(result, policy, scan_source, output / "sbom", pairs, build_id,
                          variant)
     finally:
         quality.restore_files(originals)
@@ -273,13 +239,13 @@ def check(project: Path, output: Path, config: str | None = None, policy_file: P
     _spdx(result, policy, output / "sbom" / "firmware.spdx.json", "spdx" in skip, require_tools)
 
     # 5. Code checks on the files in scope.
-    scope_files = _scope(in_scope, commands, policy, project)
+    scope_files = _scope(in_scope, commands, policy, home)
     units = [c for c in commands if c.file.suffix in quality.C_SUFFIXES
              and str(c.file) in scope_files]
     result.notes.append(f"code checks: {len(units)} of {len(commands)} compiled file(s) "
                         f"({policy['scope']})")
     _cppcheck(result, policy, units, work, jobs, skip, require_tools)
-    _clang_tidy(result, policy, units, work, jobs, skip, require_tools, gcc, env, project)
+    _clang_tidy(result, policy, units, work, jobs, skip, require_tools, gcc, env, home)
 
     # 6. Stack usage.
     rows = [r for r in quality.stack_usage(build_dir) if r["file"] in scope_files]
@@ -305,6 +271,193 @@ def check(project: Path, output: Path, config: str | None = None, policy_file: P
     return _finish(result, policy, output, baseline, write_baseline, github, root)
 
 
+def _source_folder(kind: str, project: Path, source: Path | None) -> Path:
+    """The folder with the project's own files: where the policy, flashwarden.yaml
+    and .clang-tidy are, and what exclude patterns are relative to."""
+    if kind != "cmake":
+        return project
+    if source is not None:
+        return source.resolve()
+    if (project / "CMakeCache.txt").is_file():
+        home = compiledb.cmake_cache(project).get("CMAKE_HOME_DIRECTORY")
+        if home and Path(home).is_dir():
+            return Path(home).resolve()
+    return project
+
+
+def _build_cubeide(result, project, config, pairs, run_build, jobs, output, work, env, echo,
+                   originals):
+    """Build a CubeIDE project from its generated makefiles. Returns (build folder,
+    compile commands, compiler, scan options), or None when the build failed."""
+    if not (project / ".cproject").is_file():
+        raise ValueError(f"{project} has no .cproject, so it is not a CubeIDE project "
+                         "(use --make or --cmake for other projects)")
+    config = cubeide.pick_configuration(project, config)
+    result.config = config
+    build_dir = project / config
+    if not (build_dir / "makefile").is_file():
+        raise ValueError(f"no makefile in {build_dir}: build the project in CubeIDE once and "
+                         f"commit the generated files in {config}/ (see the README)")
+    make = shutil.which("make")
+    if not make:
+        raise ValueError("make is not installed")
+
+    tools_dir = work / "bin"
+    result.notes += quality.compiler_wrapper(tools_dir, ["arm-none-eabi-gcc", "arm-none-eabi-g++"],
+                                             env.get("PATH", ""))
+    if tools_dir.is_dir():
+        env["PATH"] = f"{tools_dir}{os.pathsep}{env.get('PATH', '')}"
+    gcc = shutil.which("arm-none-eabi-gcc", path=env["PATH"])
+    result.tools["gcc"] = quality.tool_version([gcc, "--version"]) if gcc else None
+
+    step = result.step("build")
+    if run_build:
+        if pairs:
+            changed = quality.rewrite_paths(build_dir, pairs, originals)
+            result.notes.append(f"path map applied to {changed} generated build file(s) "
+                                "for this run; they were put back afterwards")
+        missing = quality.missing_build_inputs(build_dir)
+        guessed = quality.guess_path_map(missing, project) if missing else []
+        if guessed:
+            changed = quality.rewrite_paths(build_dir, guessed, originals)
+            pairs += guessed
+            result.notes.append("the makefile named paths from another computer; mapped "
+                                + ", ".join(f"{o} to {n}" for o, n in guessed)
+                                + f" in {changed} file(s) for this run (--path-map sets it)")
+            missing = quality.missing_build_inputs(build_dir)
+        if missing:
+            step.status, step.detail = "failed", "the makefile names files that are not here"
+            step.fails.append("the generated makefile names absolute paths that do not exist "
+                              "here: " + ", ".join(missing[:5])
+                              + ("" if len(missing) <= 5 else f" and {len(missing) - 5} more")
+                              + "; give --path-map OLD=NEW (OLD: your workspace path)")
+        elif not gcc:
+            step.status = "failed"
+            step.fails.append("arm-none-eabi-gcc not found")
+        else:
+            _run_build(result, step, [make, "-B", f"-j{jobs}", "all"], build_dir, env, output,
+                       echo, f"make -B -j{jobs} all in {config}/")
+    else:
+        step.detail = "not run: the build already in the folder was used"
+        result.notes.append("no build in this run, so no compiler warnings were collected")
+    if step.status == "failed":
+        return None
+    try:
+        commands = quality.compile_commands(build_dir, env, make)
+    except ValueError as error:
+        commands = []
+        result.notes.append(str(error))
+    return build_dir, commands, gcc, ["--cubeide", str(project), "--config", config]
+
+
+def _run_build(result, step, command, cwd, env, output, echo, done,
+               log_name: str = "build.log") -> int:
+    log = output / log_name
+    code = quality.run_logged(command, cwd, env, log, echo)
+    result.outputs[log_name.replace(".", "_")] = str(log)
+    result.findings += quality.compiler_findings(log.read_text("utf-8", "replace"), cwd)
+    if code != 0:
+        name = Path(command[0]).name
+        step.status, step.detail = "failed", f"{name} exited with code {code}"
+        step.fails.append(f"the {step.name} failed ({name} exit code {code}); see {log_name}")
+    else:
+        step.status, step.detail = "passed", done
+    return code
+
+
+def _build_gnu(result, policy, kind, project, home, run_build, jobs, target, output, env, echo,
+               commands_file, build_dir):
+    """Build a Make project or a CMake build folder. Returns (folder with the
+    objects, compile commands, compiler, scan options), or None when it failed."""
+    if kind == "make":
+        step = result.step("build")
+        if not project.is_dir():
+            raise ValueError(f"not a folder: {project}")
+        make = shutil.which("make")
+        if not make:
+            raise ValueError("make is not installed")
+        if not any((project / n).is_file() for n in ("Makefile", "makefile", "GNUmakefile")):
+            raise ValueError(f"{project} has no Makefile")
+        goal = [target] if target else []
+        if run_build:
+            _run_build(result, step, [make, "-B", f"-j{jobs}", *goal], project, env, output,
+                       echo, f"make -B -j{jobs}{' ' + target if target else ''}")
+        else:
+            step.detail = "not run: the build already in the folder was used"
+            result.notes.append("no build in this run, so no compiler warnings were collected")
+        if step.status == "failed":
+            return None
+        if commands_file:
+            commands = quality.load_compile_commands(commands_file.resolve())
+            listed = commands_file.resolve()
+        else:
+            # The dry run lists every compile; it is written for the scan below.
+            commands = quality.compile_commands(project, env, make, target)
+            listed = output / "compile_commands.json"
+            if not commands:
+                raise ValueError("make -n -B lists no compile command: is this the folder "
+                                 "where make builds the firmware? (--target names the goal)")
+        options = ["--make", str(project), "--compile-commands", str(listed)]
+        objects = (build_dir or project).resolve()
+        if build_dir:
+            options += ["--build-dir", str(objects)]
+        return objects, commands, None, options
+
+    # CMake.
+    cmake = shutil.which("cmake")
+    if not cmake:
+        raise ValueError("cmake is not installed")
+    cache = project / "CMakeCache.txt"
+    configure_args = [str(a) for a in policy["build"]["cmake_args"]]
+    if not cache.is_file():
+        if not run_build:
+            raise ValueError(f"{project} is not a configured CMake build folder")
+        if not (home / "CMakeLists.txt").is_file():
+            raise ValueError(f"{project} is not configured yet: give --source DIR, the folder "
+                             "with CMakeLists.txt, to configure it")
+        code = _run_build(result, result.step("configure"),
+                          [cmake, "-S", str(home), "-B", str(project),
+                           "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *configure_args],
+                          home, env, output, echo, "cmake configured the build folder",
+                          "configure.log")
+        if code:
+            return None
+    elif not (project / "compile_commands.json").is_file():
+        if not run_build:
+            raise ValueError(f"no compile_commands.json in {project}: configure with "
+                             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+        code = _run_build(result, result.step("configure"),
+                          [cmake, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", *configure_args,
+                           str(project)], project, env, output, echo,
+                          "cmake turned on CMAKE_EXPORT_COMPILE_COMMANDS", "configure.log")
+        if code:
+            return None
+    step = result.step("build")
+    if run_build:
+        _run_build(result, step, [cmake, "--build", str(project), "--clean-first",
+                                  "-j", str(jobs), *(["--target", target] if target else [])],
+                   project, env, output, echo,
+                   f"cmake --build --clean-first -j {jobs}" + (f" --target {target}"
+                                                               if target else ""))
+    else:
+        step.detail = "not run: the build already in the folder was used"
+        result.notes.append("no build in this run, so no compiler warnings were collected")
+    if step.status == "failed":
+        return None
+    listed = (commands_file or project / "compile_commands.json").resolve()
+    if not listed.is_file():
+        raise ValueError(f"no compile_commands.json in {project}: configure with "
+                         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+    cached = compiledb.cmake_cache(project)
+    result.config = cached.get("CMAKE_BUILD_TYPE") or None
+    compiler = cached.get("CMAKE_C_COMPILER")
+    gcc = shutil.which(compiler, path=env.get("PATH")) if compiler else None
+    options = ["--cmake", str(project)]
+    if commands_file:
+        options += ["--compile-commands", str(listed)]
+    return project, quality.load_compile_commands(listed), gcc, options
+
+
 def _repo_root(project: Path) -> Path:
     workspace = os.environ.get("GITHUB_WORKSPACE")
     if workspace and project.is_relative_to(Path(workspace).resolve()):
@@ -315,12 +468,13 @@ def _repo_root(project: Path) -> Path:
     return project
 
 
-def _sbom(result: CheckResult, policy: dict, project: Path, config: str, out: Path,
+def _sbom(result: CheckResult, policy: dict, source: list[str], out: Path,
           pairs: list, build_id: str | None, variant: str | None) -> set[str] | None:
-    """Run the scan; return the files of the components in scope (None: unknown)."""
+    """Run the scan; return the files of the components in scope (None: unknown).
+    source: the scan's options that name the project, e.g. --cubeide DIR --config X."""
     from . import cli, scan
     step = result.step("sbom")
-    argv = ["scan", "--cubeide", str(project), "--config", config, "-o", str(out)]
+    argv = ["scan", *source, "-o", str(out)]
     for old, new in pairs:
         argv += ["--path-map", f"{old}={new}"]
     if policy["sbom"]["settings"]:
@@ -683,7 +837,9 @@ def _rel(path: str | None, root: Path) -> str | None:
 
 def report(result: CheckResult, root: Path, limit: int = 40) -> str:
     verdict = "passed" if result.passed else "failed"
-    lines = [f"# Firmware check {verdict}: {Path(result.project).name} ({result.config})", ""]
+    name = (result.sbom or {}).get("product") or Path(result.project).name
+    lines = [f"# Firmware check {verdict}: {name}"
+             + (f" ({result.config})" if result.config else ""), ""]
     if result.failures:
         lines += ["What failed:", ""] + [f"- {f}" for f in result.failures] + [""]
     lines += ["| Step | Result | New findings | In baseline | Detail |",
@@ -784,13 +940,32 @@ def sarif(result: CheckResult, root: Path) -> dict:
 
 def add_parser(commands):
     c = commands.add_parser(
-        "check", help="build a CubeIDE project, write its SBOM and check its code",
+        "check", help="build a CubeIDE, Make or CMake project, write its SBOM and check its code",
         description="Build, SBOM, SPDX check, compiler warnings, cppcheck (MISRA optional), "
                     "clang-tidy, complexity, stack usage and licence policy. Exit codes: 0 "
                     "passed, 1 could not run, 4 a check failed by the policy.")
-    c.add_argument("--cubeide", type=Path, default=Path("."), metavar="DIR",
-                   help="STM32CubeIDE project folder (default: here)")
-    c.add_argument("--config", help="build configuration, e.g. Release")
+    project = c.add_mutually_exclusive_group()
+    project.add_argument("--cubeide", type=Path, metavar="DIR",
+                         help="STM32CubeIDE project folder (the default, with DIR here)")
+    project.add_argument("--make", type=Path, metavar="DIR",
+                         help="Makefile project: the folder where make builds the firmware")
+    project.add_argument("--cmake", type=Path, metavar="BUILD",
+                         help="CMake build folder; configured with --source if it is new")
+    c.add_argument("--config", help="CubeIDE build configuration, e.g. Release")
+    c.add_argument("--source", type=Path, metavar="DIR",
+                   help="with --cmake: the folder with CMakeLists.txt, to configure a new build "
+                        "folder (the policy's build.cmake_args are added)")
+    c.add_argument("--target", help="with --make or --cmake: the goal or target to build "
+                                    "(default: the default one)")
+    c.add_argument("--compile-commands", type=Path, metavar="FILE",
+                   help="with --make: compile_commands.json (e.g. from bear) instead of a dry "
+                        "run of make")
+    c.add_argument("--build-dir", type=Path, metavar="DIR",
+                   help="with --make: the folder with the objects, map and ELF, if not DIR")
+    c.add_argument("--map", type=Path, metavar="FILE",
+                   help="with --make or --cmake: the linker map, if it is not found")
+    c.add_argument("--elf", type=Path, metavar="FILE",
+                   help="with --make or --cmake: the ELF image, if it is not found")
     c.add_argument("--policy", type=Path, metavar="FILE",
                    help=f"policy file (default: {POLICY_NAME} in the project, if there)")
     build = c.add_mutually_exclusive_group()
@@ -799,8 +974,9 @@ def add_parser(commands):
     build.add_argument("--no-build", dest="build", action="store_false",
                        help="use the build already in the folder (e.g. from CubeIDE)")
     c.add_argument("--path-map", action="append", default=[], metavar="OLD=NEW",
-                   help="replace absolute paths in the generated makefiles before building "
-                        "(e.g. your workspace path with the CI checkout); repeatable")
+                   help="CubeIDE: replace absolute paths in the generated makefiles before "
+                        "building (e.g. your workspace path with the CI checkout); Make and "
+                        "CMake: map paths for the scan only; repeatable")
     c.add_argument("-j", "--jobs", type=int, help="parallel jobs (default: CPUs)")
     c.add_argument("--baseline", type=Path, metavar="FILE",
                    help="findings to ignore: only findings not in it count as new")
@@ -822,11 +998,23 @@ def add_parser(commands):
 
 
 def main_from_args(args) -> int:
+    kind = "make" if args.make else "cmake" if args.cmake else "cubeide"
+    project = args.make or args.cmake or args.cubeide or Path(".")
     try:
-        result = check(args.cubeide, args.output, args.config, args.policy, args.build,
+        given = [f"--{o.replace('_', '-')}" for o in ("source", "target", "compile_commands",
+                                                       "build_dir", "map", "elf")
+                 if getattr(args, o) is not None]
+        if kind == "cubeide" and given:
+            raise ValueError(f"{', '.join(given)}: only with --make or --cmake")
+        if kind != "cmake" and args.source:
+            raise ValueError("--source: only with --cmake")
+        if kind == "cmake" and (args.compile_commands or args.build_dir):
+            raise ValueError("--compile-commands and --build-dir: only with --make")
+        result = check(project, args.output, args.config, args.policy, args.build,
                        args.path_map, args.jobs, args.baseline, args.write_baseline,
                        args.build_id, args.variant, args.skip, args.require_tools,
-                       not args.quiet, args.github, args.scope)
+                       not args.quiet, args.github, args.scope, kind, args.source,
+                       args.compile_commands, args.target, args.build_dir, args.map, args.elf)
     except (ValueError, OSError, yaml.YAMLError) as error:
         print(f"flashwarden: error: {error}", file=sys.stderr)
         return EXIT_ERROR

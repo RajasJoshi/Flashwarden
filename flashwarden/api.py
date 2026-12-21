@@ -5,7 +5,7 @@ Both functions run what the command line runs, write the same files and
 return plain dicts (JSON-ready) instead of printing:
 
     from flashwarden import api
-    sbom = api.scan(cubeide="path/to/project", output="out")
+    sbom = api.scan(cubeide="path/to/project", output="out")   # or make=, cmake=, zephyr=
     report = api.check("path/to/project", output="check-out", path_map=[...])
 
 scan() returns {"code": 0|2|3, "results": [scan.json content, ...]}.
@@ -42,8 +42,8 @@ def scan(**options) -> dict:
     """Write an SBOM. Takes the `flashwarden scan` options as keywords, e.g.
     cubeide="proj", config="Release", output="out", strict=True,
     path_map=["OLD=NEW"]. Raises ValueError on bad input."""
-    if not options.get("cubeide") and not options.get("zephyr"):
-        raise ValueError("give cubeide= or zephyr=")
+    if not any(options.get(k) for k in ("cubeide", "zephyr", "make", "cmake")):
+        raise ValueError("give cubeide=, zephyr=, make= or cmake=")
     args = cli.build_parser().parse_args(_scan_args(**options))
     records = cli.run_scan(args, quiet=True)
     results = []
@@ -55,9 +55,11 @@ def scan(**options) -> dict:
 
 
 def check(project, output="flashwarden-check", **options) -> dict:
-    """Build, scan and check a CubeIDE project. Keywords are those of
-    flashwarden.check.check(): config, policy_file, build, path_map, jobs,
-    baseline, write_baseline, build_id, variant, skip, require_tools, scope.
+    """Build, scan and check a CubeIDE, Make or CMake project. Keywords are those
+    of flashwarden.check.check(): kind ("cubeide", "make" or "cmake"; for cmake,
+    project is the build folder), source, target, compile_commands, build_dir,
+    map_file, elf, config, policy_file, build, path_map, jobs, baseline,
+    write_baseline, build_id, variant, skip, require_tools, scope.
     The result's "exit_code" is what the command would exit with."""
     options.setdefault("echo", False)
     options.setdefault("github", False)

@@ -235,7 +235,8 @@ def document(inventory: Inventory, build: Build, include_files: bool = False) ->
     if include_files:
         parameters["defines"] = " ".join(build.settings["defines"])
     parameters.update({k: build.settings[k] for k in
-                       ("mcu", "board", "optimization", "toolchain_version_setting")
+                       ("mcu", "board", "cpu", "optimization", "toolchain_version_setting",
+                        "build_system", "generator")
                        if build.settings.get(k)})
     parameters.update(build.ioc)
     if inventory.variant:

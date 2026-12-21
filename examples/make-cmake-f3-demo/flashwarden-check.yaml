@@ -1,0 +1,7 @@
+# Flashwarden check policy for the Make and CMake demo (see
+# flashwarden-check.example.yaml for every setting).
+build:
+  # Used when `flashwarden check --cmake cmake-build --source .` configures a new
+  # build folder; Make builds ignore it.
+  cmake_args:
+    - -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake

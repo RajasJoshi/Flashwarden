@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flashwarden"
-version = "0.3.8"
+version = "0.4.0"
 description = "Firmware SBOM and security tooling for microcontrollers: SPDX 3.0.1 SBOMs from the build itself"
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Rajas Joshi" }]
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6"]
-keywords = ["sbom", "spdx", "firmware", "embedded", "microcontroller", "stm32", "zephyr",
+keywords = ["sbom", "spdx", "firmware", "embedded", "microcontroller", "stm32", "zephyr", "cmake",
             "security"]
 classifiers = [
     "Development Status :: 3 - Alpha",

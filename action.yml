@@ -1,19 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # Flashwarden firmware check as a GitHub Action: builds an STM32CubeIDE project
-# from its committed generated makefiles, writes the SPDX 3.0.1 SBOM, checks it
-# and runs the code checks on the files the build compiled. See README.md,
-# "Firmware check in CI".
+# from its committed generated makefiles, or a Make or CMake project, writes the
+# SPDX 3.0.1 SBOM, checks it and runs the code checks on the files the build
+# compiled. See README.md, "Firmware check".
 name: Flashwarden firmware check
-description: Build an STM32CubeIDE project, write its SPDX 3.0.1 SBOM and run code quality checks
+description: Build an STM32CubeIDE, Make or CMake firmware project, write its SPDX 3.0.1 SBOM and run code quality checks
 author: Rajas Joshi
 branding:
   icon: shield
   color: blue
 
 inputs:
+  build-system:
+    description: cubeide (a folder with .cproject), make (a folder with a Makefile) or cmake (a build folder)
+    default: cubeide
   project:
-    description: Folder with the project's .cproject, relative to the workspace
+    description: The project folder (cubeide, make) or the CMake build folder (cmake), relative to the workspace
     default: "."
+  source:
+    description: For cmake, the folder with CMakeLists.txt, used to configure a new build folder (the policy's build.cmake_args are added)
+    default: ""
+  target:
+    description: For make or cmake, the goal or target to build (default the default one)
+    default: ""
   config:
     description: CubeIDE build configuration (default from flashwarden-check.yaml, else the first one)
     default: ""
@@ -80,8 +89,12 @@ runs:
       shell: bash
       env:
         TOOLCHAIN: ${{ inputs.arm-toolchain }}
+        BUILD_SYSTEM: ${{ inputs.build-system }}
       run: |
         packages=(make cppcheck clang-tidy)
+        if [ "$BUILD_SYSTEM" = cmake ]; then
+          packages+=(cmake ninja-build)
+        fi
         if [ "$TOOLCHAIN" = apt ]; then
           packages+=(gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi)
         fi
@@ -97,7 +110,10 @@ runs:
       shell: bash
       working-directory: ${{ github.workspace }}
       env:
+        BUILD_SYSTEM: ${{ inputs.build-system }}
         PROJECT: ${{ inputs.project }}
+        SOURCE: ${{ inputs.source }}
+        TARGET: ${{ inputs.target }}
         CONFIG: ${{ inputs.config }}
         POLICY: ${{ inputs.policy }}
         PATH_MAP: ${{ inputs.path-map }}
@@ -106,7 +122,13 @@ runs:
         BUILD_ID: ${{ inputs.build-id }}
         UPLOAD_EVIDENCE: ${{ inputs.upload-evidence }}
       run: |
-        args=(check --cubeide "$PROJECT" -o "$OUTPUT" --require-tools --github -q)
+        case $BUILD_SYSTEM in
+          cubeide|make|cmake) ;;
+          *) echo "::error::build-system must be cubeide, make or cmake"; exit 1 ;;
+        esac
+        args=(check "--$BUILD_SYSTEM" "$PROJECT" -o "$OUTPUT" --require-tools --github -q)
+        [ -n "$SOURCE" ] && args+=(--source "$SOURCE")
+        [ -n "$TARGET" ] && args+=(--target "$TARGET")
         [ -n "$BUILD_ID" ] && args+=(--build-id "$BUILD_ID")
         [ -n "$CONFIG" ] && args+=(--config "$CONFIG")
         [ -n "$POLICY" ] && args+=(--policy "$POLICY")

@@ -2,6 +2,41 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.4.0 (2026-12-20)
+
+Make and CMake projects: the SBOM and the firmware check now work for
+firmware built with a Makefile or CMake, not only STM32CubeIDE and Zephyr.
+
+- New `flashwarden scan --make DIR` and `flashwarden scan --cmake BUILD`. They
+  read `compile_commands.json` (CMake's `CMAKE_EXPORT_COMPILE_COMMANDS`, or
+  Bear for Make), the compiler's `.d` files (or `.ninja_deps` for Ninja) and
+  the linker map, so component detection, licences, library lists and
+  versions work as for CubeIDE. `--compile-commands`, `--map` and `--elf` name
+  the files when they are not found; with several maps, the one that names
+  the build's objects is used. Objects in the project's own static libraries
+  count as their source files; other archives are libraries.
+- STM32CubeMX Makefile and CMake projects: the `.ioc` next to the Makefile or
+  `CMakeLists.txt` gives the HAL, CMSIS and CubeMX versions, as for CubeIDE.
+- New `flashwarden check --make DIR` (builds with `make -B`, compile commands
+  from a dry run, or `--compile-commands` for a Bear file) and
+  `flashwarden check --cmake BUILD` (`cmake --build --clean-first`; `--source`
+  configures a new build folder with the compile commands on and the policy's
+  new `build.cmake_args`). `--target` and the policy's `build.target` name the
+  goal. The policy, `flashwarden.yaml` and `.clang-tidy` are read from the
+  source folder.
+- The GitHub Action has a `build-system` input (`cubeide`, `make`, `cmake`)
+  and `source` and `target` inputs; CI runs it on a new example,
+  `examples/make-cmake-f3-demo/`, both ways.
+- `flashwarden.api.scan()` takes `make=` and `cmake=`; `api.check()` takes
+  `kind=`, `source=` and the other new options.
+- The SBOM's build element records the build system, the CMake generator and
+  the CPU from `-mcpu`; its build type is `.../build/make` or
+  `.../build/cmake`.
+- The make dry run used for CubeIDE projects now follows recursive makes into
+  their folders (`make -w`) and skips compiler launchers such as ccache.
+- `report.md` is headed with the product name (from the SBOM) instead of the
+  folder name.
+
 ## 0.3.8 (2026-12-20)
 
 Fixes the release job that stopped the 0.3.7 release.

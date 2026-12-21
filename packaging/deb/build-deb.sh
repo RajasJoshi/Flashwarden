@@ -69,14 +69,15 @@ Maintainer: $maintainer
 Installed-Size: $size
 Depends: python3 (>= 3.10), python3-yaml
 Recommends: make, gcc-arm-none-eabi, libnewlib-arm-none-eabi, binutils-arm-none-eabi, cppcheck, clang-tidy, git
+Suggests: cmake, ninja-build, bear
 Section: devel
 Priority: optional
 Homepage: https://github.com/RajasJoshi/flashwarden
 Description: firmware SBOM and code checks for microcontrollers
- Flashwarden writes SPDX 3.0.1 SBOMs from STM32CubeIDE and Zephyr builds,
- using the linker map and dependency files as evidence. Its check command
- builds a CubeIDE project, checks the SBOM and runs cppcheck, clang-tidy,
- compiler warnings and stack usage on your own code.
+ Flashwarden writes SPDX 3.0.1 SBOMs from STM32CubeIDE, Make, CMake and
+ Zephyr builds, using the linker map and dependency files as evidence. Its
+ check command builds a CubeIDE, Make or CMake project, checks the SBOM and
+ runs cppcheck, clang-tidy, compiler warnings and stack usage on your code.
 CONTROL
 
 # File permissions as dpkg expects them, whatever the umask was.
