@@ -117,6 +117,12 @@ struct ScanArgs {
     /// Do not compare copied libraries with upstream
     #[arg(long)]
     no_fingerprints: bool,
+    /// Compare the copied library NAME with this git repository's history (a URL, cloned into your cache, or a local clone); repeatable
+    #[arg(long, value_name = "NAME=URL|DIR")]
+    repo: Vec<String>,
+    /// Branch, tag or commit of NAME's --repo to read (default: HEAD)
+    #[arg(long, value_name = "NAME=REF")]
+    repo_ref: Vec<String>,
     #[arg(short, long, default_value = "flashwarden-out")]
     output: PathBuf,
 }
@@ -174,6 +180,12 @@ struct LibraryArgs {
     /// Forget hashes recorded before (default: add these to them)
     #[arg(long)]
     replace: bool,
+    /// Compare the folder with this git repository's history (a URL, cloned into your cache, or a local clone) and record the commit, release, licence and source it matches
+    #[arg(long, value_name = "URL|DIR", requires = "folder")]
+    repo: Option<String>,
+    /// With --repo: the branch, tag or commit to read (default: HEAD)
+    #[arg(long = "ref", value_name = "REF", requires = "repo")]
+    git_ref: Option<String>,
     /// File to write (default: ~/.config/flashwarden/libraries/NAME.yaml)
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -299,6 +311,8 @@ fn scan(a: ScanArgs) -> ExitCode {
         build_id: a.build_id,
         fingerprints: a.fingerprints,
         no_fingerprints: a.no_fingerprints,
+        repo: a.repo,
+        repo_ref: a.repo_ref,
         output: Some(a.output),
     };
     match commands::run_scan(&options, false) {
@@ -323,6 +337,8 @@ fn library(a: LibraryArgs) -> ExitCode {
         cpe: a.cpe,
         replace: a.replace,
         output: a.output,
+        repo: a.repo,
+        repo_ref: a.git_ref,
     };
     let mut notes = Vec::new();
     let result = commands::record_library(&options, &mut notes);
@@ -333,6 +349,9 @@ fn library(a: LibraryArgs) -> ExitCode {
         Err(e) => error(e),
         Ok(r) => {
             println!("{}: recorded {} file(s), {} new hash(es); folder names: {}", r.entry.name, r.files, r.added, r.entry.folders.join(", "));
+            for line in &r.upstream {
+                println!("{line}");
+            }
             println!("Wrote {}", r.output.display());
             if r.entry.version.is_none() && r.entry.source.is_none() {
                 println!("Add 'source' and 'copied_on' (or 'version') to it, so scans can say where the library came from.");

@@ -15,7 +15,7 @@ use crate::fingerprints::{self, Package};
 use crate::identify::{self, Found};
 use crate::libraries::{self, Library};
 use crate::settings::Config;
-use crate::{gnu, util, Result};
+use crate::{gnu, upstream, util, Result};
 
 #[derive(Clone, Debug)]
 pub struct File {
@@ -103,6 +103,38 @@ pub struct Component {
     pub library: Option<String>,
     /// Where its files sit upstream.
     pub upstream_match: Option<fingerprints::Match>,
+    /// Upstream commit the copy was taken from: from your library list, or
+    /// from a confident match with a repository named with --repo.
+    pub upstream_commit: Option<String>,
+    /// A copy whose files differ from the copy recorded in your library list,
+    /// or from the upstream version it matches.
+    pub modified: Option<Modified>,
+}
+
+/// A copied library changed after it was copied.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Modified {
+    /// What it was compared with, e.g. "the copy recorded in your library list".
+    pub against: String,
+    /// Its files that differ, as named in the component.
+    pub files: Vec<String>,
+    /// Compiled files compared.
+    pub compared: usize,
+}
+
+/// Up to five names, and how many more.
+fn shorten(names: &[String]) -> String {
+    let mut shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 5 {
+        shown += &format!(" and {} more", names.len() - 5);
+    }
+    shown
+}
+
+impl Modified {
+    pub fn describe(&self) -> String {
+        format!("{} of {} file(s) differ from {}: {}", self.files.len(), self.compared, self.against, shorten(&self.files))
+    }
 }
 
 impl Component {
@@ -146,6 +178,9 @@ impl Component {
             Some(p) => format!("copied from {p}"),
             None => "copied".into(),
         };
+        if let Some(commit) = &self.upstream_commit {
+            text += &format!(" at commit {}", &commit[..commit.len().min(12)]);
+        }
         if let Some(on) = &self.copied_on {
             text += &format!(" on {on}");
         }
@@ -237,6 +272,7 @@ impl Component {
             "settings" => "flashwarden.yaml",
             "license-file" => "LICENSE file",
             "library-list" => "library list",
+            "upstream" => "upstream LICENSE file",
             "defaults" => "defaults.yaml",
             "cli" => "--license",
             _ => "package",
@@ -328,6 +364,9 @@ pub struct LibraryRow {
     pub folder: String,
     pub how: String,
     pub used: bool,
+    /// The folder compared with what the library list records; None if it
+    /// records no files.
+    pub drift: Option<libraries::Drift>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -975,8 +1014,9 @@ fn library_roots(
         found.version_from = lib.version.as_ref().map(|_| "library-list".into());
         found.license = lib.license.clone();
         found.explicit = true;
-        found.source = lib.source.clone();
+        found.source = lib.source.clone().or_else(|| lib.repo.clone());
         found.copied_on = lib.copied_on.clone();
+        found.upstream_commit = lib.commit.clone();
         vendored.insert(root, found.done());
     }
     matches
@@ -1073,9 +1113,25 @@ fn opaque(
     added
 }
 
+/// Key of the fingerprints prefix for repositories named with --repo.
+pub const REPO_KEY: &str = "repo:";
+
+/// The repository named with --repo for this component (by its name, or the
+/// key of the library detected in it), if any.
+fn asked_repo(comp: &Component, prints: &IndexMap<String, Package>) -> Option<String> {
+    [Some(comp.name.to_lowercase()), comp.library.as_ref().map(|l| l.to_lowercase())]
+        .into_iter()
+        .flatten()
+        .map(|n| format!("{REPO_KEY}{n}"))
+        .find(|k| prints.contains_key(k))
+}
+
 /// The fingerprints that fit a component: by the library detected in it, its
 /// name, or the library its files name in their headers.
 fn library_of(comp: &Component, prints: &IndexMap<String, Package>) -> Option<String> {
+    if let Some(key) = asked_repo(comp, prints) {
+        return Some(key);
+    }
     if let Some(l) = comp.library.as_ref().filter(|l| prints.contains_key(*l)) {
         return Some(l.clone());
     }
@@ -1102,8 +1158,34 @@ fn infer_version(comp: &mut Component, prints: &IndexMap<String, Package>, warni
     let Some(library) = library_of(comp, prints) else { return };
     let files: Vec<(String, Vec<u8>)> =
         comp.files.values().filter(|f| f.path.is_file()).filter_map(|f| Some((f.name.clone(), std::fs::read(&f.path).ok()?))).collect();
-    let Some(found) = fingerprints::match_copy(&prints[&library], &library, &files) else { return };
+    let package = &prints[&library];
+    let shown_key = library.strip_prefix(REPO_KEY).unwrap_or(&library).to_string();
+    let Some(found) = fingerprints::match_copy(package, &shown_key, &files) else { return };
     comp.notes.push(format!("compared with upstream history: {}", found.describe()));
+    if let Some(origin) = upstream::origin(package, &found) {
+        comp.upstream_commit = Some(origin.commit.clone());
+        comp.notes.push(format!("upstream match: {}", origin.describe()));
+        if comp.download.is_none() && comp.source_info.is_none() {
+            comp.download = origin.download.clone();
+        }
+        if comp.purl.is_none() && comp.version.is_none() {
+            comp.purl = origin.purl.clone();
+        }
+        if let (Some(licence), None) = (&origin.license, comp.declared_license()) {
+            comp.package_license = Some(licence.clone());
+            comp.package_license_from = Some("upstream".into());
+            comp.license_detail =
+                Some(format!("{} at commit {}", origin.license_file.clone().unwrap_or_default(), &origin.commit[..origin.commit.len().min(12)]));
+        }
+    }
+    if comp.version.is_some() {
+        // named with --repo but its version is known: keep it, only compare
+        if found.confident() && !found.changed_files.is_empty() && comp.modified.is_none() {
+            comp.modified = Some(Modified { against: format!("upstream {}", match_place(&found)), files: found.changed_files.clone(), compared: found.files });
+        }
+        comp.upstream_match = Some(found);
+        return;
+    }
     if let (true, Some(version)) = (found.confident(), found.version()) {
         comp.version = Some(version.clone());
         comp.version_from = Some("inferred".into());
@@ -1124,7 +1206,20 @@ fn infer_version(comp: &mut Component, prints: &IndexMap<String, Package>, warni
     if found.confident() && differ > 0 {
         comp.notes.push(format!("{differ} file(s) differ from that upstream state: local changes, which a CVE fix list for that release may not cover"));
     }
+    if found.confident() && !found.changed_files.is_empty() && comp.modified.is_none() {
+        comp.modified = Some(Modified { against: format!("upstream {}", match_place(&found)), files: found.changed_files.clone(), compared: found.files });
+    }
     comp.upstream_match = Some(found);
+}
+
+/// "freemodbus at v1.5", or at its commit when no release is in range.
+fn match_place(found: &fingerprints::Match) -> String {
+    let repo = found.repo.clone().unwrap_or_else(|| found.library.clone());
+    match (found.releases.first(), &found.first) {
+        (Some(tag), _) => format!("{repo} at {tag}"),
+        (None, Some((sha, _))) => format!("{repo} at commit {sha}"),
+        _ => repo,
+    }
 }
 
 static INCLUDE_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?m)^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]"#).unwrap());
@@ -1166,6 +1261,7 @@ impl Placer<'_> {
         comp.identity_from = found.identity_from.clone();
         comp.version_from = found.version_from.clone();
         comp.copied_on = found.copied_on.clone();
+        comp.upstream_commit = found.upstream_commit.clone();
         comp.library = found.library.clone().or_else(|| if found.key.starts_with("vendored-") { None } else { Some(found.key.clone()) });
         match &found.source {
             Some(s) if s.starts_with("http://") || s.starts_with("https://") => comp.download = Some(s.clone()),
@@ -1520,16 +1616,66 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
         if arena[i].files.is_empty() {
             continue;
         }
-        let differ = m.total - m.same;
-        if !m.library.files.is_empty() && differ > 0 {
-            arena[i].notes.push(format!(
-                "{differ} of {} compiled file(s) differ from the copies recorded in the library list: local changes, or another version of the library",
-                m.total
+        let comp = &mut arena[i];
+        // Files changed from upstream, as recorded with 'flashwarden library --repo'.
+        let from_upstream: Vec<String> = m.library.modified.iter().filter(|rel| comp.files.values().any(|f| &f.name == *rel)).cloned().collect();
+        if !m.changed.is_empty() || !from_upstream.is_empty() {
+            let mut against = Vec::new();
+            if !m.changed.is_empty() {
+                against.push("the copy recorded in your library list".to_string());
+            }
+            if !from_upstream.is_empty() {
+                let at = match (&m.library.version, &m.library.commit) {
+                    (Some(v), _) => format!(" version {v}"),
+                    (None, Some(c)) => format!(" at commit {}", &c[..c.len().min(12)]),
+                    _ => String::new(),
+                };
+                against.push(format!("upstream {}{at} (as your library list records)", m.library.repo.clone().unwrap_or_else(|| m.library.name.clone())));
+            }
+            let mut files: Vec<String> = m.changed.iter().chain(from_upstream.iter()).cloned().collect();
+            files.sort();
+            files.dedup();
+            let modified = Modified { against: against.join(" and "), files, compared: m.total };
+            comp.notes.push(format!("modified copy: {}", modified.describe()));
+            warnings.push(format!("{}: modified copy: {}", comp.name, modified.describe()));
+            comp.modified = Some(modified);
+        }
+        if !m.unrecorded.is_empty() {
+            comp.notes.push(format!(
+                "{} of {} compiled file(s) are not in the library list ({}); run 'flashwarden library {}' again to record them",
+                m.unrecorded.len(),
+                m.total,
+                shorten(&m.unrecorded),
+                m.library.name
             ));
+        }
+    }
+    let mut drifts: IndexMap<PathBuf, libraries::Drift> = IndexMap::new();
+    for (root, m) in &library_matches {
+        if m.library.files.is_empty() || !root.is_dir() {
+            continue;
+        }
+        match libraries::drift(&m.library, root) {
+            Ok(d) => {
+                if d.changed_since_recorded() {
+                    warnings.push(format!(
+                        "{}: its folder {} changed since it was recorded in {}: {}; if the change is meant to stay, record it again with 'flashwarden library {} --folder {}'",
+                        m.library.name,
+                        shown_root(root, &project),
+                        util::shown(&m.library.declared_in),
+                        d.detail(),
+                        m.library.name,
+                        shown_root(root, &project)
+                    ));
+                }
+                drifts.insert(root.clone(), d);
+            }
+            Err(e) => warnings.push(format!("{}: its folder could not be compared with the library list: {e}", m.library.name)),
         }
     }
 
     ioc_versions(build, &mut arena, &components);
+    let mut repos_used: HashSet<String> = HashSet::new();
 
     let used_roots: HashSet<&PathBuf> = third.iter().filter(|(_, &i)| !arena[i].files.is_empty()).map(|((_, r), _)| r).collect();
     for (root, entry) in &vendored {
@@ -1559,8 +1705,14 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
             }
         } else if arena[i].category == "third-party" {
             let comp = &mut arena[i];
-            if comp.version.is_none() {
+            if comp.version.is_none() || asked_repo(comp, prints).is_some() {
+                if let Some(key) = asked_repo(comp, prints) {
+                    repos_used.insert(key);
+                }
                 infer_version(comp, prints, &mut warnings);
+            }
+            if let Some(m) = comp.modified.as_ref().filter(|m| m.against.starts_with("upstream ")) {
+                warnings.push(format!("{}: modified copy: {}", comp.name, m.describe()));
             }
             if comp.upstream_match.is_none() {
                 comp.notes.push("files are hashed but not compared with upstream: Flashwarden has no fingerprints of this library, or it has a version".into());
@@ -1576,6 +1728,10 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
                 warnings.push(format!("{}: named only from its folder; declare it under 'vendored' in flashwarden.yaml", comp.name));
             }
         }
+    }
+
+    for key in prints.keys().filter(|k| k.starts_with(REPO_KEY) && !repos_used.contains(*k)) {
+        warnings.push(format!("--repo {}: no copied library of that name in this build", &key[REPO_KEY.len()..]));
     }
 
     if !arena[unknown].files.is_empty() {
@@ -1733,6 +1889,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
             folder: shown_root(&m.root, &project),
             how: m.how(),
             used: vendored.get(&m.root).is_some_and(|f| f.identity_from == "library-list"),
+            drift: drifts.get(&m.root).cloned(),
         })
         .collect();
     let mut taken: Vec<Option<Component>> = arena.into_iter().map(Some).collect();

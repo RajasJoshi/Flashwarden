@@ -40,6 +40,8 @@ pub struct Found {
     pub copied_on: Option<String>,
     /// Key of the library detected inside a vendored root.
     pub library: Option<String>,
+    /// Upstream commit a copy was taken from, from your library list.
+    pub upstream_commit: Option<String>,
 }
 
 impl Found {
@@ -61,6 +63,7 @@ impl Found {
             source: None,
             copied_on: None,
             library: None,
+            upstream_commit: None,
         }
     }
     pub fn version(mut self, v: Option<String>) -> Self {
@@ -797,7 +800,7 @@ pub fn config_template(path: &Path) -> Option<String> {
     None
 }
 
-const LICENSE_FILES: [&str; 10] =
+pub const LICENSE_FILES: [&str; 10] =
     ["LICENSE", "LICENSE.txt", "LICENSE.md", "License.md", "License.txt", "LICENCE", "LICENCE.txt", "COPYING", "COPYING.LESSER", "COPYING.LIB"];
 
 pub fn directory_license(root: &Path) -> Option<String> {

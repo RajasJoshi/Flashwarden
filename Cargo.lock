@@ -313,7 +313,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "flashwarden"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "indexmap",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "flashwarden-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "flashwarden",

@@ -216,7 +216,11 @@ fn lib(t: &Path, files: &[(&str, char)], name: &str) -> libraries::Library {
         cpe: None,
         source: None,
         copied_on: None,
+        repo: None,
+        commit: None,
+        modified: Vec::new(),
         files: files.iter().map(|(k, c)| (k.to_string(), vec![h(*c)])).collect(),
+        folder_sha256: Vec::new(),
     }
 }
 
@@ -322,6 +326,98 @@ fn library_files_are_checked_when_loaded() {
         assert!(message.contains(error), "{error}: {message}");
     }
     assert!(error_of(libraries::load(&[t.join("missing")])).contains("not found"));
+}
+
+// --- 0.5.1: modified copies, folder drift, upstream records in library files
+
+#[test]
+fn changed_and_unrecorded_compiled_files_of_a_copy() {
+    let (_d, t) = tmp();
+    let project = t.join("proj");
+    let recorded = lib(&t, &[("ctr_lib/ramp/ramp.c", 'a'), ("ctr_lib/ramp/ramp.h", 'b'), ("ctr_lib/sys.h", 'c')], "c_lib");
+    let files = hashes(
+        &project,
+        &[("x/c_lib/ctr_lib/ramp/ramp.c", 'a'), ("x/c_lib/ctr_lib/ramp/ramp.h", 'z'), ("x/c_lib/ctr_lib/new.c", 'y'), ("x/c_lib/ctr_lib/sys.h", 'c')],
+    );
+    let found = libraries::find(&[recorded], &files, &project, &mut Vec::new());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].changed, ["ctr_lib/ramp/ramp.h"]);
+    assert_eq!(found[0].unrecorded, ["ctr_lib/new.c"]);
+}
+
+#[test]
+fn folder_drift_against_the_library_list() {
+    let (_d, t) = tmp();
+    let root = t.join("c_lib");
+    write(root.join("ramp.c"), "int ramp;\n");
+    write(root.join("ramp.h"), "int ramp(void);\n");
+    write(root.join(".git/x.c"), "hidden\n");
+    write(root.join("README"), "not code\n");
+    let files = libraries::code_files(&root).unwrap();
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["ramp.c", "ramp.h"]);
+    let digest = libraries::folder_digest(&files);
+    let mut recorded =
+        libraries::Library { name: "c_lib".into(), files: files.iter().map(|(k, v)| (k.clone(), vec![v.clone()])).collect(), ..Default::default() };
+    // Recorded from evidence (no folder digest): unchanged files are no news.
+    let d = libraries::drift(&recorded, &root).unwrap();
+    assert!(!d.changed_since_recorded() && !d.whole_folder);
+    assert_eq!(d.short(), "no recorded file changed");
+    // Recorded with its folder: the same folder is "unchanged".
+    recorded.folder_sha256 = vec![digest.clone()];
+    let d = libraries::drift(&recorded, &root).unwrap();
+    assert!(d.same_as_recorded && d.digest == digest);
+    assert_eq!(d.short(), "unchanged");
+    // A changed file, an added one and a removed one.
+    write(root.join("ramp.c"), "int ramp = 2;\n");
+    write(root.join("extra.h"), "#define X 1\n");
+    std::fs::remove_file(root.join("ramp.h")).unwrap();
+    let d = libraries::drift(&recorded, &root).unwrap();
+    assert!(d.changed_since_recorded());
+    assert_eq!((d.changed.clone(), d.added.clone(), d.missing.clone()), (vec!["ramp.c".to_string()], vec!["extra.h".to_string()], vec!["ramp.h".to_string()]));
+    assert_eq!(d.short(), "1 changed, 1 added, 1 missing");
+    assert_eq!(d.detail(), "1 changed (ramp.c), 1 added (extra.h), 1 missing (ramp.h)");
+    // Without the folder digest only the changed file counts.
+    recorded.folder_sha256.clear();
+    let d = libraries::drift(&recorded, &root).unwrap();
+    assert_eq!(d.short(), "1 changed");
+    assert!(d.added.is_empty() && d.missing.is_empty());
+}
+
+#[test]
+fn library_files_take_the_upstream_keys_of_0_5_1() {
+    let (_d, t) = tmp();
+    let text =
+        format!("name: c_lib\nrepo: https://github.com/acme/c_lib.git\ncommit: 9462AD85E7AB\nmodified: [ctr_lib/ramp/ramp.c]\nfolder_sha256: ['{}']\n", h('f'));
+    let found = libraries::load(&[write(t.join("c_lib.yaml"), &text)]).unwrap();
+    assert_eq!(found[0].repo.as_deref(), Some("https://github.com/acme/c_lib.git"));
+    assert_eq!(found[0].commit.as_deref(), Some("9462ad85e7ab"));
+    assert_eq!(found[0].modified, ["ctr_lib/ramp/ramp.c"]);
+    assert_eq!(found[0].folder_sha256, [h('f')]);
+    for (text, error) in [
+        ("name: x\ncommit: main\n".to_string(), "git commit hash"),
+        ("name: x\nfolder_sha256: ['12']\n".to_string(), "folder_sha256"),
+        ("name: x\nmodified: {a: 1}\n".to_string(), "modified"),
+    ] {
+        let message = error_of(libraries::load(&[write(t.join("bad.yaml"), &text)]));
+        assert!(message.contains(error), "{error}: {message}");
+    }
+    // Written back the way it was read.
+    let entry = libraries::Entry {
+        name: "c_lib".into(),
+        repo: found[0].repo.clone(),
+        commit: found[0].commit.clone(),
+        modified: found[0].modified.clone(),
+        folder_sha256: found[0].folder_sha256.clone(),
+        files: IndexMap::from([("ctr_lib/ramp/ramp.c".to_string(), vec![h('a')])]),
+        ..Default::default()
+    };
+    let path = t.join("out/c_lib.yaml");
+    libraries::write_library(&path, &entry).unwrap();
+    let back = libraries::load(&[path]).unwrap();
+    assert_eq!(
+        (back[0].commit.clone(), back[0].modified.clone(), back[0].folder_sha256.clone()),
+        (found[0].commit.clone(), found[0].modified.clone(), found[0].folder_sha256.clone())
+    );
 }
 
 // --- upstream fingerprints

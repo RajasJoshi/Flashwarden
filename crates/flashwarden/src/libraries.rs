@@ -18,9 +18,11 @@ use crate::yaml::{self, Out, Yaml};
 use crate::{util, Error, Result};
 
 pub const DEFAULT_KEYS: [&str; 5] = ["contact", "copyright_holders", "libraries", "license", "supplier"];
-pub const LIBRARY_KEYS: [&str; 10] = ["copied_on", "cpe", "files", "folders", "license", "name", "purl", "source", "supplier", "version"];
+pub const LIBRARY_KEYS: [&str; 14] =
+    ["commit", "copied_on", "cpe", "files", "folder_sha256", "folders", "license", "modified", "name", "purl", "repo", "source", "supplier", "version"];
 pub const CODE_SUFFIXES: [&str; 11] = [".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".s", ".asm", ".inc"];
 static SHA256: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
+static COMMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9A-Fa-f]{7,64}$").unwrap());
 
 /// The tool's name before 0.3.5; its files are still read.
 pub const OLD_NAME: &str = "mcusbom";
@@ -144,7 +146,7 @@ fn expand_user(text: &str) -> PathBuf {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Library {
     pub name: String,
     pub folders: Vec<String>,
@@ -156,8 +158,16 @@ pub struct Library {
     pub cpe: Option<String>,
     pub source: Option<String>,
     pub copied_on: Option<String>,
+    /// Upstream git repository it was copied from (0.5.1).
+    pub repo: Option<String>,
+    /// Upstream commit the copy matches (0.5.1).
+    pub commit: Option<String>,
+    /// Files changed from that upstream commit (0.5.1).
+    pub modified: Vec<String>,
     /// Path in it -> SHA-256s.
     pub files: IndexMap<String, Vec<String>>,
+    /// Digests of whole recorded folders, one per copy (0.5.1): see [`folder_digest`].
+    pub folder_sha256: Vec<String>,
 }
 
 impl Library {
@@ -181,6 +191,37 @@ pub fn check_library(entry: &Yaml, where_: &str, declared_in: &Path) -> Result<L
     let field = |k: &str| text_field(&place, entry, k, false);
     let (version, supplier, license, purl, cpe, source) =
         (field("version")?, field("supplier")?, field("license")?, field("purl")?, field("cpe")?, field("source")?);
+    let (repo, commit) = (field("repo")?, field("commit")?);
+    if let Some(c) = &commit {
+        if !COMMIT.is_match(c) {
+            return Err(Error::msg(format!("{place}: 'commit' must be a git commit hash (7 to 64 hexadecimal digits)")));
+        }
+    }
+    let modified: Vec<String> = match entry.value("modified").filter(|v| v.truthy()) {
+        Some(v) => {
+            names_list(v, &format!("{place}: modified")).map_err(|_| Error::msg(format!("{place}: 'modified' must be a list of file paths in the library")))?
+        }
+        None => Vec::new(),
+    };
+    let mut folder_sha256: Vec<String> = Vec::new();
+    if let Some(value) = entry.value("folder_sha256").filter(|v| v.truthy()) {
+        let list = match value {
+            Yaml::Str(s) => vec![Yaml::Str(s.clone())],
+            Yaml::List(l) => l.clone(),
+            _ => vec![Yaml::Null],
+        };
+        for v in &list {
+            match v {
+                Yaml::Str(s) if SHA256.is_match(&s.to_lowercase()) => {
+                    let s = s.to_lowercase();
+                    if !folder_sha256.contains(&s) {
+                        folder_sha256.push(s);
+                    }
+                }
+                _ => return Err(Error::msg(format!("{place}: 'folder_sha256' must be SHA-256 hashes (64 hexadecimal digits, in quotes)"))),
+            }
+        }
+    }
     if let Some(l) = &license {
         check_license(l, &format!("{place}: license must be an SPDX licence expression"))?;
     }
@@ -230,7 +271,11 @@ pub fn check_library(entry: &Yaml, where_: &str, declared_in: &Path) -> Result<L
         cpe,
         source,
         copied_on: approximate_date(&place, entry.value("copied_on"))?,
+        repo,
+        commit: commit.map(|c| c.to_lowercase()),
+        modified,
         files: hashes,
+        folder_sha256,
     })
 }
 
@@ -296,6 +341,11 @@ pub struct Match {
     pub same: usize,
     /// Compiled files under it.
     pub total: usize,
+    /// Compiled files whose path the library list records, with other content:
+    /// a modified copy (paths inside the library, sorted).
+    pub changed: Vec<String>,
+    /// Compiled files the library list does not record at all.
+    pub unrecorded: Vec<String>,
 }
 
 impl Match {
@@ -392,7 +442,22 @@ pub fn find(libraries: &[Library], hashes: &IndexMap<PathBuf, String>, project: 
                     util::shown(&lib.declared_in)
                 ));
             }
-            matches.insert(root.clone(), Match { library: lib.clone(), root, by_folder, same, total: under.len() });
+            let (mut changed, mut unrecorded) = (Vec::new(), Vec::new());
+            if !lib.files.is_empty() {
+                for p in &under {
+                    let Ok(rel) = p.strip_prefix(&root) else { continue };
+                    let rel = util::posix(rel);
+                    let hash = &hashes[**p];
+                    match lib.files.get(&rel) {
+                        Some(values) if !values.contains(hash) => changed.push(rel),
+                        None if !known.contains(hash) => unrecorded.push(rel),
+                        _ => {}
+                    }
+                }
+                changed.sort();
+                unrecorded.sort();
+            }
+            matches.insert(root.clone(), Match { library: lib.clone(), root, by_folder, same, total: under.len(), changed, unrecorded });
         }
     }
     let mut out: Vec<Match> = matches.into_values().collect();
@@ -415,6 +480,103 @@ pub fn code_files(folder: &Path) -> Result<IndexMap<String, String>> {
     Ok(out)
 }
 
+/// One digest for a whole folder: SHA-256 over its code files' paths and
+/// SHA-256s, sorted by path. Any file changed, added or removed changes it.
+pub fn folder_digest(files: &IndexMap<String, String>) -> String {
+    let mut lines: Vec<String> = files.iter().map(|(rel, sha)| format!("{rel}\t{sha}\n")).collect();
+    lines.sort();
+    util::sha256_bytes(lines.concat().as_bytes())
+}
+
+/// How a library's folder in a project compares with what the library list
+/// records: every source and header file under it, compiled or not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drift {
+    /// Recorded paths whose content is none of the recorded ones.
+    pub changed: Vec<String>,
+    /// Files the library list does not record (only told when a folder digest was recorded).
+    pub added: Vec<String>,
+    /// Recorded files not in the folder (only told when a folder digest was recorded).
+    pub missing: Vec<String>,
+    /// The folder's digest now.
+    pub digest: String,
+    /// The library list records folder digests, so a whole-folder check was possible.
+    pub whole_folder: bool,
+    /// The folder is one of the recorded copies, byte for byte.
+    pub same_as_recorded: bool,
+}
+
+impl Drift {
+    /// The folder differs from what was recorded.
+    pub fn changed_since_recorded(&self) -> bool {
+        !self.same_as_recorded && (!self.changed.is_empty() || self.whole_folder)
+    }
+
+    /// Short text for a table cell.
+    pub fn short(&self) -> String {
+        if self.same_as_recorded {
+            return "unchanged".into();
+        }
+        if !self.changed_since_recorded() {
+            return "no recorded file changed".into();
+        }
+        let mut parts = vec![format!("{} changed", self.changed.len())];
+        if self.whole_folder {
+            parts.push(format!("{} added", self.added.len()));
+            parts.push(format!("{} missing", self.missing.len()));
+        }
+        parts.join(", ")
+    }
+
+    /// Longer text naming the files (at most five of each kind).
+    pub fn detail(&self) -> String {
+        let names = |what: &str, list: &[String]| -> Option<String> {
+            if list.is_empty() {
+                return None;
+            }
+            let mut shown = list.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            if list.len() > 5 {
+                shown += &format!(" and {} more", list.len() - 5);
+            }
+            Some(format!("{} {what} ({shown})", list.len()))
+        };
+        let parts: Vec<String> =
+            [names("changed", &self.changed), names("added", &self.added), names("missing", &self.missing)].into_iter().flatten().collect();
+        if parts.is_empty() {
+            "the same files, but the folder is none of the recorded copies".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Compare a library's folder with the library list. Added and missing files
+/// count only for a library recorded with its whole folder (`folder_sha256`),
+/// since one recorded from a scan's evidence lists only the compiled files.
+pub fn drift(library: &Library, root: &Path) -> Result<Drift> {
+    let files = code_files(root)?;
+    let digest = folder_digest(&files);
+    let whole_folder = !library.folder_sha256.is_empty();
+    let mut out = Drift { same_as_recorded: library.folder_sha256.contains(&digest), digest, whole_folder, ..Default::default() };
+    if out.same_as_recorded {
+        return Ok(out);
+    }
+    for (rel, sha) in &files {
+        match library.files.get(rel) {
+            Some(values) if !values.contains(sha) => out.changed.push(rel.clone()),
+            None if whole_folder => out.added.push(rel.clone()),
+            _ => {}
+        }
+    }
+    if whole_folder {
+        out.missing = library.files.keys().filter(|rel| !files.contains_key(*rel)).cloned().collect();
+    }
+    out.changed.sort();
+    out.added.sort();
+    out.missing.sort();
+    Ok(out)
+}
+
 /// A library file's details, in the order they are written.
 #[derive(Clone, Debug, Default)]
 pub struct Entry {
@@ -427,7 +589,11 @@ pub struct Entry {
     pub copied_on: Option<String>,
     pub purl: Option<String>,
     pub cpe: Option<String>,
+    pub repo: Option<String>,
+    pub commit: Option<String>,
+    pub modified: Vec<String>,
     pub files: IndexMap<String, Vec<String>>,
+    pub folder_sha256: Vec<String>,
 }
 
 /// Write one library file; files map to one hash, or a list when copies differ.
@@ -444,10 +610,18 @@ pub fn write_library(path: &Path, entry: &Entry) -> Result<()> {
         ("copied_on", &entry.copied_on),
         ("purl", &entry.purl),
         ("cpe", &entry.cpe),
+        ("repo", &entry.repo),
+        ("commit", &entry.commit),
     ] {
         if let Some(v) = value {
             items.push((key.into(), Out::Str(v.clone())));
         }
+    }
+    if !entry.modified.is_empty() {
+        items.push(("modified".into(), Out::List(entry.modified.clone())));
+    }
+    if !entry.folder_sha256.is_empty() {
+        items.push(("folder_sha256".into(), Out::List(entry.folder_sha256.clone())));
     }
     let mut files: Vec<(&String, &Vec<String>)> = entry.files.iter().collect();
     files.sort_by(|a, b| a.0.cmp(b.0));
