@@ -166,14 +166,16 @@ fn license_source(from: &str) -> String {
     .to_string()
 }
 
-pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Value {
+/// The files the build produced and the images you ship, with their SHA-256
+/// and SHA-512: (path, sha256, sha512).
+pub fn outputs(inventory: &Inventory, build: &Build) -> Vec<(PathBuf, String, String)> {
     let mut listed: Vec<PathBuf> = Vec::new();
     for p in build.outputs.iter().chain(inventory.images.iter()) {
         if !listed.contains(p) {
             listed.push(p.clone());
         }
     }
-    let outputs: Vec<(PathBuf, String, String)> = listed
+    listed
         .into_iter()
         .filter(|p| p.is_file())
         .map(|p| {
@@ -181,7 +183,11 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
             let b = util::sha512_file(&p).unwrap_or_default();
             (p, a, b)
         })
-        .collect();
+        .collect()
+}
+
+/// What the document's UUID is made from: the same build gives the same UUID.
+pub fn seed(inventory: &Inventory, outputs: &[(PathBuf, String, String)], include_files: bool) -> String {
     let mut file_hashes: Vec<&String> = inventory.components.iter().flat_map(|c| c.files.values().map(|f| &f.sha256)).collect();
     file_hashes.sort();
     let py = |v: &Option<String>| v.clone().unwrap_or_else(|| "None".into());
@@ -194,7 +200,12 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
     ];
     seed_parts.extend(outputs.iter().map(|o| o.1.clone()));
     seed_parts.extend(file_hashes.into_iter().cloned());
-    let seed = seed_parts.join("|");
+    seed_parts.join("|")
+}
+
+pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Value {
+    let outputs = outputs(inventory, build);
+    let seed = seed(inventory, &outputs, include_files);
     let uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, seed.as_bytes());
     let mut writer =
         Writer { namespace: format!("https://spdx.org/spdxdocs/flashwarden-{uuid}"), elements: Vec::new(), ids: HashSet::new(), licenses: HashMap::new() };

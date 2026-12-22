@@ -269,7 +269,8 @@ fn freertos(d: &Path) -> Option<Found> {
     // "+" marks a development version, which has no release tag.
     let tag = version.as_deref().filter(|v| !v.ends_with('+'));
     let purl = github("FreeRTOS/FreeRTOS-Kernel", tag, "V");
-    let cpe = version.as_ref().map(|v| format!("cpe:2.3:o:amazon:freertos:{}:*:*:*:*:*:*:*", v.trim_end_matches('+')));
+    // The NVD lists FreeRTOS as an application ("a"); before 0.6.0 this was "o".
+    let cpe = version.as_ref().map(|v| format!("cpe:2.3:a:amazon:freertos:{}:*:*:*:*:*:*:*", v.trim_end_matches('+')));
     Some(Found::new("freertos-kernel", "FreeRTOS-Kernel", d).version(version).supplier("Amazon Web Services").purl(Some(purl)).cpe(cpe).evidence(how).done())
 }
 

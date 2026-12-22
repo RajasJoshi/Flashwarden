@@ -1,0 +1,35 @@
+{
+  "about": "Not a vulnerability database. For a few known vulnerabilities in embedded libraries, which source files the vulnerable code is in, so that Flashwarden can use the linker map to tell whether that code is in the image. A pattern without a slash matches a file name; one with a slash matches the path inside the component (or, with anywhere, inside any component). Listing more files than needed is the safe direction: a vulnerability is proposed as not affecting the firmware only when none of the listed files is linked.",
+  "hints": [
+    {
+      "ids": ["CVE-2021-31571"],
+      "files": ["queue.c"],
+      "where": "the FreeRTOS queue code (queue.c)"
+    },
+    {
+      "ids": ["CVE-2021-31572"],
+      "files": ["stream_buffer.c"],
+      "where": "FreeRTOS stream buffers (stream_buffer.c)"
+    },
+    {
+      "ids": ["CVE-2021-32020"],
+      "files": ["heap_1.c", "heap_2.c", "heap_4.c", "heap_5.c"],
+      "where": "the FreeRTOS heap implementations (heap_1, heap_2, heap_4, heap_5)"
+    },
+    {
+      "ids": ["CVE-2021-43997"],
+      "files": ["*_MPU/*", "*ARM_CM23*", "*ARM_CM33*", "*ARM_CM35P*", "*ARM_CM55*", "*ARM_CM85*", "mpu_wrappers*.c"],
+      "where": "the FreeRTOS ports that use the MPU"
+    },
+    {
+      "ids": [
+        "CVE-2018-16522", "CVE-2018-16523", "CVE-2018-16524", "CVE-2018-16525", "CVE-2018-16526",
+        "CVE-2018-16527", "CVE-2018-16528", "CVE-2018-16598", "CVE-2018-16599", "CVE-2018-16600",
+        "CVE-2018-16601", "CVE-2018-16602", "CVE-2018-16603"
+      ],
+      "files": ["FreeRTOS_*.c", "aws_*.c", "iot_*.c"],
+      "anywhere": true,
+      "where": "FreeRTOS+TCP and the AWS IoT libraries"
+    }
+  ]
+}

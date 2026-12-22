@@ -58,3 +58,9 @@ components:
 #     license: LicenseRef-Feaser-Commercial   # if you hold the commercial licence
 #   - component: mcuboot-st
 #     version: "1.7.2"                        # when it cannot be read from files
+# vex:                     # your verdicts on known vulnerabilities, used with --cve
+#   - id: CVE-2021-31571
+#     component: FreeRTOS-Kernel   # optional: default every component it matches
+#     status: not_affected         # affected, not_affected, under_investigation, fixed
+#     justification: vulnerable_code_cannot_be_controlled_by_adversary   # only with not_affected
+#     reason: every queue is created at start-up with constant sizes   # required

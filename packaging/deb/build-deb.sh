@@ -47,7 +47,7 @@ Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $size
 Recommends: make, gcc-arm-none-eabi, libnewlib-arm-none-eabi, binutils-arm-none-eabi, cppcheck, clang-tidy, git
-Suggests: cmake, ninja-build, bear
+Suggests: cmake, ninja-build, bear, curl
 Section: devel
 Priority: optional
 Homepage: https://github.com/RajasJoshi/flashwarden

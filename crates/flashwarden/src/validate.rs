@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Check an SPDX 3.0.1 document offline: against the official SPDX 3.0.1 JSON
+//! Check an SPDX 3.0.1 document (or, since 0.6.0, a CycloneDX 1.6 one, see
+//! [`crate::cyclonedx::check_value`]) offline: against the official SPDX 3.0.1 JSON
 //! schema (bundled, from the SPDX specification's published files), for
 //! references to elements that are not in the document, and, where Python's
 //! spdx-python-model is installed, with the official SPDX bindings too.
@@ -28,6 +29,8 @@ pub struct Report {
     pub problems: Vec<String>,
     /// The version of spdx-python-model, when it ran too.
     pub python_model: Option<String>,
+    /// spdx or cyclonedx (0.6.0): what the file was checked as.
+    pub format: String,
 }
 
 /// Problems of one element, checked against its class's definition.
@@ -166,13 +169,16 @@ pub fn python_model(path: &Path) -> Option<(String, Vec<String>)> {
 pub fn check_file(path: &Path, python: bool) -> Report {
     let text = match util::read_text(path) {
         Ok(t) => t,
-        Err(e) => return Report { problems: vec![format!("{}: {e}", path.display())], python_model: None },
+        Err(e) => return Report { problems: vec![format!("{}: {e}", path.display())], python_model: None, format: "spdx".into() },
     };
     let document: Value = match serde_json::from_str(&text) {
         Ok(d) => d,
-        Err(e) => return Report { problems: vec![format!("not JSON: {e}")], python_model: None },
+        Err(e) => return Report { problems: vec![format!("not JSON: {e}")], python_model: None, format: "spdx".into() },
     };
-    let mut report = Report { problems: check_value(&document), python_model: None };
+    if document.get("bomFormat").and_then(Value::as_str) == Some("CycloneDX") {
+        return Report { problems: crate::cyclonedx::check_value(&document), python_model: None, format: "cyclonedx".into() };
+    }
+    let mut report = Report { problems: check_value(&document), python_model: None, format: "spdx".into() };
     if python {
         if let Some((version, problems)) = python_model(path) {
             for p in problems {

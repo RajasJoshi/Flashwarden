@@ -20,7 +20,7 @@ env:
   # The release every test scan and check is compared with, output file by output
   # file (tests whose output changed on purpose since then opt out). Up to 0.5.0
   # this was the Python release v0.4.0, to check the Rust port.
-  REFERENCE: v0.5.1
+  REFERENCE: v0.5.2
 
 jobs:
   lint:
@@ -161,11 +161,15 @@ jobs:
           source: ${{ matrix.source }}
           arm-toolchain: apt
           install: source
+          cyclonedx: "true"
           artifact-name: example-firmware-check-${{ matrix.build-system }}
-      - name: The example passes and its SBOM is valid SPDX 3.0.1
+      - name: The example passes and its SBOMs are valid SPDX 3.0.1 and CycloneDX 1.6
         env:
           RESULT: ${{ steps.check.outputs.result }}
           SBOM: ${{ steps.check.outputs.sbom }}
+          CYCLONEDX: ${{ steps.check.outputs.cyclonedx }}
         run: |
           test "$RESULT" = passed
           flashwarden validate "$SBOM"
+          test -n "$CYCLONEDX"
+          flashwarden validate "$CYCLONEDX"

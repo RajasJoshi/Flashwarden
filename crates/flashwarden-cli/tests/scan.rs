@@ -22,7 +22,7 @@ fn scan_end_to_end() {
     assert_eq!(scan(&t, &project, &out, &["--include-files"]), 0);
     let found = packages(&out);
     assert_eq!(found["FreeRTOS-Kernel"]["software_packageVersion"], "10.3.1");
-    assert!(s(&found["FreeRTOS-Kernel"]["externalIdentifier"][0]["identifier"]).starts_with("cpe:2.3:o:amazon:freertos:10.3.1:"));
+    assert!(s(&found["FreeRTOS-Kernel"]["externalIdentifier"][0]["identifier"]).starts_with("cpe:2.3:a:amazon:freertos:10.3.1:"));
     let files: Vec<String> = graph(&out).iter().filter(|e| e["type"] == "software_File").map(|e| s(&e["name"]).to_string()).collect();
     for name in ["Core/Src/main.c", "tasks.c", "include/task.h", "demo.elf"] {
         assert!(files.contains(&name.to_string()), "{name}");

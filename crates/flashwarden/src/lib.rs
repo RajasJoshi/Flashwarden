@@ -4,6 +4,8 @@
 //! It writes SPDX 3.0.1 SBOMs from the build itself (STM32CubeIDE managed
 //! builds, Zephyr, Make and CMake), using the linker map and the compiler's
 //! dependency files as evidence, and checks a project's code with `check`.
+//! It can also write the SBOM as CycloneDX 1.6, look up known
+//! vulnerabilities of its components and write VEX statements ([`vulns`]).
 //!
 //! The command line is a thin layer over this library. For programs and a
 //! GUI, [`api`] runs the same commands and returns their results as JSON.
@@ -14,6 +16,7 @@ pub mod check;
 pub mod commands;
 pub mod compiledb;
 pub mod cubeide;
+pub mod cyclonedx;
 pub mod fingerprints;
 pub mod gnu;
 pub mod identify;
@@ -26,6 +29,7 @@ pub mod supplier;
 pub mod upstream;
 pub mod util;
 pub mod validate;
+pub mod vulns;
 pub mod yaml;
 pub mod zephyr;
 

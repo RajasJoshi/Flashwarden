@@ -59,6 +59,9 @@ stack:
 licences:
   deny: []
   review: []
+vulnerabilities:
+  check: false
+  data: []
 fail_on:
   compiler_warnings: null
   cppcheck: error
@@ -72,6 +75,7 @@ fail_on:
   spdx_invalid: true
   denied_licence: true
   unknown_licence: false
+  vulnerabilities: none
 "#;
 
 fn cppcheck_order(severity: &str) -> Option<u8> {
@@ -122,6 +126,8 @@ pub struct FailOn {
     pub spdx_invalid: bool,
     pub denied_licence: bool,
     pub unknown_licence: bool,
+    /// affected, or under_investigation (affected or still to check); None: none (0.6.0).
+    pub vulnerabilities: Option<String>,
 }
 
 /// A policy file merged over the defaults, with its paths made absolute.
@@ -150,6 +156,10 @@ pub struct Policy {
     pub warn_bytes: i64,
     pub deny: Vec<String>,
     pub review: Vec<String>,
+    /// Look up known vulnerabilities in every check, as --cve (0.6.0).
+    pub cve_check: bool,
+    /// Vulnerability data files, as --cve-data.
+    pub cve_data: Vec<PathBuf>,
     pub fail: FailOn,
     pub base: Option<PathBuf>,
 }
@@ -220,12 +230,21 @@ pub fn load_policy(path: Option<&Path>) -> Result<Policy> {
                     return Err(Error::msg(format!("{name}: licences.{key} must be a list")));
                 }
             }
+            if !matches!(merged.get("vulnerabilities").and_then(|l| l.get("data")), Some(Yaml::List(_))) {
+                return Err(Error::msg(format!("{name}: vulnerabilities.data must be a list of files")));
+            }
+            match fail.get("vulnerabilities") {
+                Some(Yaml::Null) | Some(Yaml::Bool(false)) | None => {}
+                Some(Yaml::Str(s)) if ["none", "affected", "under_investigation"].contains(&s.as_str()) => {}
+                _ => return Err(Error::msg(format!("{name}: fail_on.vulnerabilities must be none, affected or under_investigation"))),
+            }
             (merged, Some(util::resolve(p).parent().unwrap_or(Path::new("/")).to_path_buf()))
         }
     };
     let section = |name: &str| merged.get(name).cloned().unwrap_or(Yaml::Null);
     let (build, sbom, cpp, tidy, stack, lic, fail) =
         (section("build"), section("sbom"), section("cppcheck"), section("clang_tidy"), section("stack"), section("licences"), section("fail_on"));
+    let vulns_section = section("vulnerabilities");
     let place = |value: Option<&Yaml>| -> Option<PathBuf> {
         let t = text(value)?;
         Some(match &base {
@@ -258,6 +277,14 @@ pub fn load_policy(path: Option<&Path>) -> Result<Policy> {
         warn_bytes: int(stack.get("warn_bytes")).unwrap_or(512),
         deny: strings(lic.get("deny")),
         review: strings(lic.get("review")),
+        cve_check: truthy(&vulns_section, "check"),
+        cve_data: strings(vulns_section.get("data"))
+            .into_iter()
+            .map(|t| match &base {
+                Some(b) => util::resolve(&b.join(t)),
+                None => PathBuf::from(t),
+            })
+            .collect(),
         fail: FailOn {
             compiler_warnings: int(fail.get("compiler_warnings")).filter(|_| !matches!(fail.get("compiler_warnings"), Some(Yaml::Null) | None)),
             cppcheck: match fail.get("cppcheck") {
@@ -274,6 +301,10 @@ pub fn load_policy(path: Option<&Path>) -> Result<Policy> {
             spdx_invalid: truthy(&fail, "spdx_invalid"),
             denied_licence: truthy(&fail, "denied_licence"),
             unknown_licence: truthy(&fail, "unknown_licence"),
+            vulnerabilities: match fail.get("vulnerabilities") {
+                Some(Yaml::Str(s)) if s != "none" => Some(s.clone()),
+                _ => None,
+            },
         },
         base,
     })
@@ -395,6 +426,13 @@ pub struct CheckOptions {
     /// Read no supplier SBOM, not even one flashwarden.yaml names or the
     /// STM32Cube package folder holds.
     pub no_supplier_sboms: bool,
+    /// Also write the SBOM as CycloneDX 1.6 (0.6.0; as `scan --cyclonedx`).
+    pub cyclonedx: bool,
+    /// Look up known vulnerabilities and write VEX (0.6.0; as `scan --cve`).
+    pub cve: bool,
+    pub cve_offline: bool,
+    pub cve_data: Vec<PathBuf>,
+    pub cve_source: Vec<String>,
 }
 
 impl Default for CheckOptions {
@@ -427,6 +465,11 @@ impl Default for CheckOptions {
             repo_ref: Vec::new(),
             supplier_sbom: Vec::new(),
             no_supplier_sboms: false,
+            cyclonedx: false,
+            cve: false,
+            cve_offline: false,
+            cve_data: Vec::new(),
+            cve_source: Vec::new(),
         }
     }
 }
@@ -535,6 +578,11 @@ pub fn check(options: &CheckOptions) -> Result<CheckResult> {
     scan_options.repo_ref = options.repo_ref.clone();
     scan_options.supplier_sbom = options.supplier_sbom.clone();
     scan_options.no_supplier_sboms = options.no_supplier_sboms;
+    scan_options.cyclonedx = options.cyclonedx;
+    scan_options.cve = options.cve || policy.cve_check;
+    scan_options.cve_offline = options.cve_offline;
+    scan_options.cve_data = policy.cve_data.iter().chain(options.cve_data.iter()).cloned().collect();
+    scan_options.cve_source = options.cve_source.clone();
     let in_scope = sbom(&mut result, &policy, scan_options, &output.join("sbom"), &pairs, options.build_id.as_deref(), options.variant.as_deref());
     quality::restore_files(&mut originals);
 
@@ -938,6 +986,14 @@ fn sbom(
     lic.status = if lic_fails.is_empty() { "passed" } else { "failed" }.into();
     lic.detail = format!("{checked} third-party component(s) in the image");
     lic.fails.extend(lic_fails);
+    if record.vulnerabilities.is_some() || out.join("firmware.cdx.json").is_file() {
+        result.outputs.insert("cyclonedx".into(), util::posix(&out.join("firmware.cdx.json")));
+    }
+    if let Some(report) = &record.vulnerabilities {
+        vulnerability_step(result, policy, report);
+        result.outputs.insert("vex".into(), util::posix(&out.join("firmware.vex.cdx.json")));
+        result.outputs.insert("openvex".into(), util::posix(&out.join("firmware.openvex.json")));
+    }
     let step = result.step("sbom");
     if !step.fails.is_empty() {
         step.status = "failed".into();
@@ -949,6 +1005,52 @@ fn sbom(
         }
     }
     Some(files)
+}
+
+/// The vulnerability check as a step: each affected vulnerability an error
+/// finding, each still to check a warning (0.6.0).
+fn vulnerability_step(result: &mut CheckResult, policy: &Policy, report: &crate::vulns::Report) {
+    let mut fails = Vec::new();
+    for s in &report.statements {
+        let severity = match s.status.as_str() {
+            "affected" => "error",
+            "under_investigation" => "warning",
+            _ => continue,
+        };
+        let shown = if s.status == "affected" { "affected" } else { "to check" };
+        result.findings.push(Finding::new(
+            "vulnerability",
+            &s.id,
+            severity,
+            format!(
+                "{}: {} ({}) {shown}: {}{}",
+                s.component_name,
+                s.id,
+                s.severity(),
+                s.detail,
+                s.fixed_in.as_ref().map(|f| format!("; fixed in {f}")).unwrap_or_default()
+            ),
+        ));
+        let fail = match policy.fail.vulnerabilities.as_deref() {
+            Some("affected") => s.status == "affected",
+            Some("under_investigation") => true,
+            _ => false,
+        };
+        if fail {
+            fails.push(format!("{} {shown}: {}", s.component_name, s.id));
+        }
+    }
+    let step = result.step("vulnerabilities");
+    step.status = if fails.is_empty() { "passed" } else { "failed" }.into();
+    step.detail = format!(
+        "{} component(s) looked up: {} affected, {} to check, {} not affected, {} fixed",
+        report.checked.len(),
+        report.count("affected"),
+        report.count("under_investigation"),
+        report.count("not_affected"),
+        report.count("fixed")
+    );
+    step.fails.extend(fails);
 }
 
 /// Licence identifiers of an SPDX expression; 'X WITH Y' stays one part.
@@ -1267,6 +1369,9 @@ fn verdict(result: &mut CheckResult, policy: &Policy) {
     count(result, "sbom", &["sbom"]);
     count(result, "licences", &["licence"]);
     count(result, "spdx", &["spdx"]);
+    if result.steps.iter().any(|s| s.name == "vulnerabilities") {
+        count(result, "vulnerabilities", &["vulnerability"]);
+    }
     let mut failures = Vec::new();
     for step in &mut result.steps {
         if !step.fails.is_empty() && step.status != "error" {
@@ -1386,6 +1491,23 @@ pub fn report(result: &CheckResult, root: &Path, limit: usize) -> String {
                 s("license").unwrap_or_default(),
                 s("cve_check").unwrap_or_else(|| "automatic".into())
             ));
+        }
+    }
+    if let Some(v) = result.sbom.as_ref().and_then(|s| s.get("vulnerabilities")) {
+        let rows: Vec<&Value> = v.get("statements").and_then(Value::as_array).into_iter().flatten().filter(|s| s["status"] != "not_affected").collect();
+        let not_affected = v.get("counts").and_then(|c| c.get("not_affected")).and_then(Value::as_u64).unwrap_or(0);
+        lines.extend([String::new(), "## Known vulnerabilities".into(), String::new()]);
+        if rows.is_empty() {
+            lines.push(format!("None affecting the firmware or left to check ({not_affected} not affected). See sbom/summary.md."));
+        } else {
+            lines.push("| Vulnerability | Component | Severity | Status | Fixed in |".into());
+            lines.push("| --- | --- | --- | --- | --- |".into());
+            for r in rows.iter().take(limit) {
+                let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let status = if s("status") == "under_investigation" { "to check".to_string() } else { s("status") };
+                lines.push(format!("| {} | {} | {} | {status} | {} |", s("id"), s("component"), s("severity"), s("fixed_in")));
+            }
+            lines.push(format!("\n{not_affected} more not affected; the reasons are in sbom/summary.md and the VEX files."));
         }
     }
     let tools: Vec<String> = result.tools.iter().filter_map(|(k, v)| v.as_ref().filter(|v| !v.is_empty()).map(|v| format!("{k} {v}"))).collect();

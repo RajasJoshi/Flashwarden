@@ -47,6 +47,10 @@ licences:                    # SPDX patterns for components linked into the imag
   deny: []                   # e.g. ["GPL-*", "AGPL-*"]: fails the check
   review: []                 # e.g. ["LGPL-*"]: reported for a person to look at
 
+vulnerabilities:
+  check: false               # look up known vulnerabilities in every check (as --cve)
+  data: []                   # vulnerability data files, as --cve-data (relative to this file)
+
 fail_on:
   compiler_warnings: null    # most new GCC warnings allowed; null: never fail
   cppcheck: error            # lowest severity that fails: error, warning, style, none
@@ -60,3 +64,4 @@ fail_on:
   spdx_invalid: true
   denied_licence: true
   unknown_licence: false
+  vulnerabilities: none      # none, affected, or under_investigation (affected or still to check)

@@ -13,7 +13,7 @@ use crate::libraries::{self, Defaults, Library};
 use crate::scan::{self, Inventory};
 use crate::settings::{self, CliValues};
 use crate::yaml::Yaml;
-use crate::{compiledb, cubeide, fingerprints, spdx3, upstream, util, zephyr, Error, Result, VERSION};
+use crate::{compiledb, cubeide, cyclonedx, fingerprints, spdx3, upstream, util, vulns, zephyr, Error, Result, VERSION};
 
 /// The options of `flashwarden scan`. Exactly one of cubeide, zephyr, make
 /// and cmake names the build.
@@ -54,6 +54,16 @@ pub struct ScanOptions {
     pub supplier_sbom: Vec<PathBuf>,
     /// Read no supplier SBOM at all (0.5.2).
     pub no_supplier_sboms: bool,
+    /// Also write the SBOM as CycloneDX 1.6 JSON, firmware.cdx.json (0.6.0).
+    pub cyclonedx: bool,
+    /// Look up known vulnerabilities and write VEX statements (0.6.0; implies cyclonedx).
+    pub cve: bool,
+    /// With cve: only the cache and cve_data, no network.
+    pub cve_offline: bool,
+    /// Vulnerability data files (NVD API 2.0 JSON, OSV JSON, folders of OSV files); implies cve.
+    pub cve_data: Vec<PathBuf>,
+    /// Online sources to ask: nvd, osv (empty: both).
+    pub cve_source: Vec<String>,
     /// Default: flashwarden-out
     pub output: Option<PathBuf>,
 }
@@ -66,6 +76,19 @@ pub struct ScanRecord {
     pub code: i32,
     pub inventory: Inventory,
     pub problems: Vec<String>,
+    /// The vulnerability check, when it ran (0.6.0).
+    pub vulnerabilities: Option<vulns::Report>,
+}
+
+impl ScanOptions {
+    /// Whether the vulnerability check runs.
+    pub fn cve_wanted(&self) -> bool {
+        self.cve || self.cve_offline || !self.cve_data.is_empty()
+    }
+
+    fn vuln_options(&self) -> vulns::Options {
+        vulns::Options { online: !self.cve_offline, sources: self.cve_source.clone(), data: self.cve_data.clone() }
+    }
 }
 
 /// OLD=NEW pairs.
@@ -84,6 +107,9 @@ pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
         .collect();
     if given.len() != 1 {
         return Err(Error::msg("give one of --cubeide, --zephyr, --make or --cmake"));
+    }
+    if let Some(bad) = args.cve_source.iter().find(|s| !vulns::SOURCES.contains(&s.as_str())) {
+        return Err(Error::msg(format!("unknown vulnerability source '{bad}' (known: {})", vulns::SOURCES.join(", "))));
     }
     let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
     let kind = if args.make.is_some() {
@@ -289,7 +315,17 @@ fn run_one(
     std::fs::create_dir_all(output).map_err(|e| Error::io(output, e))?;
     let target = output.join("firmware.spdx.json");
     write(&target, &spdx3::dumps(&document))?;
-    let summary_text = summary(&inventory, &problems);
+    let report = if args.cve_wanted() { Some(vulns::check(&inventory, &config.vex, &args.vuln_options())?) } else { None };
+    if args.cyclonedx || report.is_some() {
+        write(&output.join("firmware.cdx.json"), &cyclonedx::dumps(&cyclonedx::document(&inventory, build)))?;
+    }
+    if let Some(r) = &report {
+        write(&output.join("firmware.vex.cdx.json"), &cyclonedx::dumps(&vulns::vex_cyclonedx(r, &inventory, build)))?;
+        write(&output.join("firmware.openvex.json"), &(util::dumps(&vulns::openvex(r, &inventory, build), 2, false) + "\n"))?;
+    } else if !config.vex.is_empty() && !quiet {
+        eprintln!("flashwarden: note: flashwarden.yaml has vex entries; they are used with --cve");
+    }
+    let summary_text = summary_with(&inventory, &problems, report.as_ref());
     write(&output.join("summary.md"), &summary_text)?;
     write(&output.join("evidence.json"), &util::dumps(&evidence(&inventory), 1, true))?;
     let code = if !problems.is_empty() {
@@ -299,10 +335,20 @@ fn run_one(
     } else {
         0
     };
-    write(&output.join("scan.json"), &util::dumps(&scan_record(&inventory, &problems, code), 1, true))?;
+    let mut record = scan_record(&inventory, &problems, code);
+    if let Some(r) = &report {
+        record["vulnerabilities"] = vulns::record(r);
+    }
+    write(&output.join("scan.json"), &util::dumps(&record, 1, true))?;
     if !quiet {
         println!("{summary_text}");
         println!("Wrote {} (share) and {} (keep: lists your files)", target.display(), output.join("evidence.json").display());
+        if args.cyclonedx || report.is_some() {
+            println!("Wrote {} (CycloneDX 1.6)", output.join("firmware.cdx.json").display());
+        }
+        if report.is_some() {
+            println!("Wrote {} and {} (VEX)", output.join("firmware.vex.cdx.json").display(), output.join("firmware.openvex.json").display());
+        }
         for hint in &inventory.hints {
             eprintln!("flashwarden: note: {hint}");
         }
@@ -313,7 +359,7 @@ fn run_one(
             eprintln!("  - {problem}");
         }
     }
-    Ok(ScanRecord { output: output.to_path_buf(), code, inventory, problems })
+    Ok(ScanRecord { output: output.to_path_buf(), code, inventory, problems, vulnerabilities: report })
 }
 
 fn write(path: &Path, text: &str) -> Result<()> {
@@ -326,6 +372,11 @@ fn or_empty(value: Option<u64>) -> String {
 
 /// summary.md: what a person reads after a scan.
 pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
+    summary_with(inventory, strict, None)
+}
+
+/// summary.md with the vulnerability check's section, when it ran (0.6.0).
+pub fn summary_with(inventory: &Inventory, strict: &[String], vulnerabilities: Option<&vulns::Report>) -> String {
     let mut rows = vec![
         "| Component | Version | Type | Evidence | Files | Bytes linked | Licence | Licence from |".to_string(),
         "| --- | --- | --- | --- | --- | --- | --- | --- |".to_string(),
@@ -388,6 +439,9 @@ pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
             String::new(),
         ]);
         parts.extend(by_hand.iter().map(|c| format!("- {}: {}", c.name, c.cve_hint())));
+    }
+    if let Some(r) = vulnerabilities {
+        parts.extend(vulns::summary_lines(r));
     }
     let modified: Vec<_> = inventory.components.iter().filter_map(|c| c.modified.as_ref().map(|m| (c, m))).collect();
     if !modified.is_empty() {
