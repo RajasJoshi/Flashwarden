@@ -10,9 +10,9 @@ use regex::Regex;
 
 use crate::libraries::{self, Defaults, Library};
 use crate::yaml::{self, Yaml};
-use crate::{util, Error, Result};
+use crate::{util, vulns, Error, Result};
 
-pub const SETTINGS_KEYS: [&str; 14] = [
+pub const SETTINGS_KEYS: [&str; 15] = [
     "components",
     "contact",
     "copyright_holders",
@@ -27,7 +27,9 @@ pub const SETTINGS_KEYS: [&str; 14] = [
     "variant",
     "vendored",
     "version",
+    "vex",
 ];
+pub const VEX_KEYS: [&str; 5] = ["component", "id", "justification", "reason", "status"];
 pub const OPAQUE_KEYS: [&str; 11] = ["cpe", "file", "license", "name", "purl", "sha256", "shipped", "source", "supplier", "support_end", "version"];
 pub const VENDORED_KEYS: [&str; 9] = ["copied_on", "cpe", "license", "name", "path", "purl", "source", "supplier", "version"];
 
@@ -170,6 +172,37 @@ pub struct Config {
     pub no_supplier_sboms: bool,
     /// Folders left out of the SBOM (0.5.2).
     pub out_of_scope: Vec<OutOfScope>,
+    /// Your verdicts on known vulnerabilities, for the VEX statements (0.6.0).
+    pub vex: Vec<vulns::Rule>,
+}
+
+fn check_vex(entry: &Yaml, index: usize) -> Result<vulns::Rule> {
+    let place = format!("vex entry {index}");
+    let id = text_field(&place, entry, "id", true)?.unwrap_or_default();
+    let place = format!("vex '{id}'");
+    if !vulns::valid_id(&id) {
+        return Err(Error::msg(format!("{place}: id must be a vulnerability ID such as CVE-2021-31571")));
+    }
+    let status = text_field(&place, entry, "status", true)?.unwrap_or_default();
+    if !vulns::STATUSES.contains(&status.as_str()) {
+        return Err(Error::msg(format!("{place}: status must be one of {}", vulns::STATUSES.join(", "))));
+    }
+    let justification = match text_field(&place, entry, "justification", false)? {
+        None => None,
+        Some(j) => Some(
+            vulns::normalise_justification(&j)
+                .ok_or_else(|| Error::msg(format!("{place}: justification must be one of {}", vulns::JUSTIFICATIONS.join(", "))))?
+                .to_string(),
+        ),
+    };
+    if status == "not_affected" && justification.is_none() {
+        return Err(Error::msg(format!("{place}: not_affected needs a justification: {}", vulns::JUSTIFICATIONS.join(", "))));
+    }
+    if status != "not_affected" && justification.is_some() {
+        return Err(Error::msg(format!("{place}: a justification goes only with status not_affected")));
+    }
+    let reason = text_field(&place, entry, "reason", true)?.unwrap_or_default();
+    Ok(vulns::Rule { id, component: text_field(&place, entry, "component", false)?, status, justification, reason })
 }
 
 fn check_out_of_scope(data: &Yaml) -> Result<Vec<OutOfScope>> {
@@ -331,6 +364,13 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
         }
         for (i, e) in entries(&data, "vendored", &VENDORED_KEYS)?.into_iter().enumerate() {
             config.vendored.push(check_vendored(e, i + 1)?);
+        }
+        for (i, e) in entries(&data, "vex", &VEX_KEYS)?.into_iter().enumerate() {
+            let rule = check_vex(e, i + 1)?;
+            if config.vex.iter().any(|r: &vulns::Rule| r.id.eq_ignore_ascii_case(&rule.id) && r.component == rule.component) {
+                return Err(Error::msg(format!("vex '{}': listed twice for the same component", rule.id)));
+            }
+            config.vex.push(rule);
         }
         config.variant = text_field("settings", &data, "variant", false)?;
         config.version = text_field("settings", &data, "version", false)?;

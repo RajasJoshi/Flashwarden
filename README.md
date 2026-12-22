@@ -6,10 +6,13 @@
 
 Firmware SBOM and security tooling for microcontrollers.
 
-Today Flashwarden makes SPDX 3.0.1 SBOMs for MCU firmware from the build
-itself: every compiled file, the library it belongs to, and whether it reached
-the linked image. Vulnerability (CVE) checks are planned; this version lists
-components with no version for checking by hand.
+Flashwarden makes SPDX 3.0.1 SBOMs for MCU firmware from the build itself:
+every compiled file, the library it belongs to, and whether it reached the
+linked image. It can also write the SBOM as CycloneDX 1.6 for
+Dependency-Track, look up known vulnerabilities (CVEs) of its components in
+the NVD and OSV, and write VEX statements that use the linker map to tell
+which vulnerabilities reach the image; see
+[Known vulnerabilities and VEX](#known-vulnerabilities-and-vex).
 
 Handles **C firmware, bare metal or FreeRTOS, built with STM32CubeIDE managed
 builds, Makefiles or CMake** (STM32CubeMX's Makefile and CMake projects
@@ -28,9 +31,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.5.2-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.5.2_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.5.2_amd64.deb` |
-| `flashwarden-0.5.2-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.5.2-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.6.0-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.6.0_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.6.0_amd64.deb` |
+| `flashwarden-0.6.0-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.6.0-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -43,7 +46,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.5.2 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.6.0 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -68,7 +71,10 @@ flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-
 | --- | --- |
 | `firmware.spdx.json` | The SBOM: packages, versions, licences, dependencies, image hashes. No source file names. |
 | `summary.md` | Table of components and warnings |
-| `evidence.json` | Every compiled file with its hash, whether it reached the image, and where its component's version came from (`version_from`, `version_detail`). Keep it private; CVE filtering will need it. |
+| `evidence.json` | Every compiled file with its hash, whether it reached the image, and where its component's version came from (`version_from`, `version_detail`). Keep it private. |
+| `scan.json` | What `summary.md` says, as data, for scripts and CI |
+| `firmware.cdx.json` | With `--cyclonedx` or `--cve`: the SBOM as CycloneDX 1.6 JSON |
+| `firmware.vex.cdx.json`, `firmware.openvex.json` | With `--cve`: the VEX statements, as CycloneDX 1.6 and OpenVEX 0.2.0 |
 
 | Option | Meaning |
 | --- | --- |
@@ -90,6 +96,11 @@ flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-
 | `--repo-ref NAME=REF` | The branch, tag or commit of `NAME`'s repository to read (default: its `HEAD`) |
 | `--supplier-sbom FILE` | A supplier's own SBOM, such as ST's `sbom_cdx.json` (CycloneDX JSON), used for the versions and identifiers of its components (see [Supplier SBOMs](#supplier-sboms)); repeatable |
 | `--no-supplier-sboms` | Read no supplier SBOM, not even one `flashwarden.yaml` names or the STM32Cube package folder holds |
+| `--cyclonedx` | Also write the SBOM as CycloneDX 1.6 (`firmware.cdx.json`) |
+| `--cve` | Look up known vulnerabilities and write VEX (see [Known vulnerabilities and VEX](#known-vulnerabilities-and-vex)); implies `--cyclonedx` |
+| `--cve-offline` | Use only cached lookups and `--cve-data`, no network; implies `--cve` |
+| `--cve-data FILE` | Vulnerability data you downloaded: NVD API 2.0 JSON, OSV JSON, or a folder of OSV files; implies `--cve` (repeatable) |
+| `--cve-source nvd\|osv` | Ask only this online source (repeatable; default both) |
 
 Exit codes: `0` complete, `1` error, `2` SBOM written but evidence is missing,
 `3` `--strict` check failed (all files are still written; the reasons are in
@@ -244,10 +255,15 @@ scanning. Inputs: `build-system` (`cubeide`, `make` or `cmake`), `project`
 (the project folder, or the CMake build folder), `source` (CMake: the folder
 with `CMakeLists.txt`), `target`, `config`, `policy`, `path-map`, `baseline`,
 `repo` and `repo-ref` (`NAME=URL` and `NAME=REF` lines, as `--repo` and
-`--repo-ref`), `supplier-sbom` (SBOM files, one per line),
+`--repo-ref`), `supplier-sbom` (SBOM files, one per line), `cyclonedx`
+(`"true"`: also write `firmware.cdx.json`), `cve` (`"true"`: look up known
+vulnerabilities and write VEX; put an NVD API key in the job's `NVD_API_KEY`
+environment variable from a secret to make it faster), `cve-data` (data files,
+one per line),
 `build-id`, `arm-toolchain`, `output`, `artifact-name`, `upload-evidence`,
 `sarif`, `fail`, `install`; `python-version` is still accepted but no longer
-used. Outputs: `result`, `exit-code`, `sbom`, `report`. For
+used. Outputs: `result`, `exit-code`, `sbom`, `report`, and `cyclonedx` and
+`vex` (paths, empty when not written). For
 CMake it also installs `cmake` and Ninja. A Make or CMake project needs no
 generated files in git: the workflow builds it from its own Makefile or
 `CMakeLists.txt`:
@@ -288,7 +304,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.5.2" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.6.0" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -677,6 +693,124 @@ that a vulnerability check can match only their declared version and
 identifiers, not what of them is linked. Toolchain libraries (libgcc, newlib,
 libstdc++) are named and versioned from the toolchain instead.
 
+## Known vulnerabilities and VEX
+
+```sh
+flashwarden scan --cubeide . --config Release --cyclonedx -o out/   # CycloneDX 1.6 too
+flashwarden scan --cubeide . --config Release --cve -o out/         # look up CVEs, write VEX
+flashwarden scan --cubeide . --config Release --cve-offline -o out/ # from the cache only
+flashwarden check --cubeide . --cve                                  # the same in a check
+```
+
+`--cyclonedx` writes `firmware.cdx.json` beside the SPDX document: a
+CycloneDX 1.6 BOM with each component's PURL, CPE, hashes, licence, supplier,
+dependencies, upstream (pedigree) and Flashwarden's own markings as
+properties (`flashwarden:cve_check` `automatic` or `by hand`,
+`flashwarden:binary_only`, `flashwarden:evidence`, bytes linked, origin). The
+same build gives the same document. `flashwarden validate` checks CycloneDX
+1.6 files against the official schema (bundled) as well as SPDX files.
+
+`--cve` (implies `--cyclonedx`) looks up known vulnerabilities for every
+third-party and toolchain component:
+
+- **NVD**, by the component's CPE: one query per vendor and product (all its
+  CVEs), with the version ranges compared here. For FreeRTOS that is
+  `amazon:freertos`. Without an API key the NVD allows 5 requests in 30
+  seconds, so Flashwarden waits 6 seconds between them; with a key in
+  `NVD_API_KEY` (free, from https://nvd.nist.gov/developers/request-an-api-key)
+  it waits less. The key is passed to curl on standard input, not on its
+  command line.
+- **OSV**, by the component's GitHub repository and release tag (from its
+  PURL), or by the upstream commit a copy matched with `--repo`. OSV has few
+  records for embedded C libraries; the NVD has most of them.
+
+There is no bundled vulnerability database. Answers are cached in
+`$XDG_CACHE_HOME/flashwarden/vulnerabilities` (else
+`~/.cache/flashwarden/vulnerabilities`) and asked again after 24 hours; when a
+source cannot be reached the cache is used, with a note. `--cve-offline` uses
+only the cache and `--cve-data`, never the network. `--cve-data FILE` takes
+data you downloaded yourself, for machines with no internet: NVD API 2.0
+answers or 2.0 data feeds, OSV records (one, a list, or `{"vulns": [...]}`),
+or a folder of OSV files, such as one of OSV's ecosystem archives unpacked.
+Online lookups use `curl`. `FLASHWARDEN_NVD_URL` and `FLASHWARDEN_OSV_URL`
+point them at a mirror.
+
+Each vulnerability matched to a component becomes a VEX statement: affected,
+not affected (with a justification), under investigation ("to check" in
+`summary.md`) or fixed. Flashwarden decides what the build evidence can show:
+
+- For some known vulnerabilities in embedded libraries,
+  `crates/flashwarden/data/vex-hints.json` names the source files the
+  vulnerable code is in. If one of them is linked into the image, the
+  vulnerability is **affected**; if they are compiled but not linked, or not
+  part of the build, it is **not affected** (`vulnerable_code_not_present`).
+  For FreeRTOS 10.0.1 that makes CVE-2021-31571 (`queue.c`) and CVE-2021-32020
+  (`heap_4.c`) affected and CVE-2021-31572 (`stream_buffer.c`, not linked) not
+  affected, and the 2018 FreeRTOS+TCP vulnerabilities not affected when
+  FreeRTOS+TCP is not in the build.
+- A component that is compiled but none of it linked: not affected.
+- Binary-only components (prebuilt libraries, `opaque` entries) and
+  components with no version: **under investigation**, never clean. A
+  component with no version gets every known vulnerability of its product to
+  check.
+- Otherwise: **affected**, since its version is in the affected range, with
+  the version that fixes it when the record says.
+
+Your verdicts go in `flashwarden.yaml` and override Flashwarden's, with a
+reason that goes into every VEX file:
+
+```yaml
+vex:
+  - id: CVE-2021-31571
+    component: FreeRTOS-Kernel   # optional: default every component it matches
+    status: not_affected         # affected, not_affected, under_investigation, fixed
+    justification: vulnerable_code_cannot_be_controlled_by_adversary
+    reason: every queue is created at start-up with constant sizes
+  - id: CVE-2021-32020
+    status: fixed
+    reason: the 10.4.3 bounds checks are back-ported into our heap_4.c
+```
+
+`justification` (only with `not_affected`) is one of OpenVEX's
+`component_not_present`, `vulnerable_code_not_present`,
+`vulnerable_code_not_in_execute_path`,
+`vulnerable_code_cannot_be_controlled_by_adversary`,
+`inline_mitigations_already_exist`, or a CycloneDX one (`code_not_present`,
+`code_not_reachable`, `requires_configuration`, ...), which is mapped. An
+entry with a `component` that no source lists is stated anyway, for example a
+vulnerability you found yourself.
+
+The statements are written three ways: `summary.md` ("Known vulnerabilities",
+with what was looked up and how), `scan.json` (`vulnerabilities`), and the
+VEX files `firmware.vex.cdx.json` (CycloneDX 1.6; its components carry the
+bom-refs of `firmware.cdx.json`) and `firmware.openvex.json` (OpenVEX 0.2.0).
+Components that could not be looked up are listed as such, not as clean.
+
+`flashwarden check --cve` (or `vulnerabilities: check: true` in
+`flashwarden-check.yaml`) adds a `vulnerabilities` step and a section in
+`report.md`; each affected vulnerability is an error finding and each one to
+check a warning, in `report.json` and `findings.sarif`. The check fails on them
+only when the policy says so: `fail_on: vulnerabilities: affected` (or
+`under_investigation`, for affected and to check).
+
+### Dependency-Track
+
+Upload the BOM, then the VEX, to a project (`DT_URL`, `DT_API_KEY` and
+`PROJECT_UUID` are yours; the API key needs the BOM_UPLOAD and
+VULNERABILITY_ANALYSIS permissions). This is optional; Flashwarden itself
+uploads nothing:
+
+```sh
+curl -fsS -X POST "$DT_URL/api/v1/bom" -H "X-Api-Key: $DT_API_KEY" \
+  -F "project=$PROJECT_UUID" -F "bom=@out/firmware.cdx.json"
+# after Dependency-Track has processed the BOM:
+curl -fsS -X POST "$DT_URL/api/v1/vex" -H "X-Api-Key: $DT_API_KEY" \
+  -F "project=$PROJECT_UUID" -F "vex=@out/firmware.vex.cdx.json"
+```
+
+Dependency-Track matches vulnerabilities itself, from the CPEs and PURLs in the
+BOM; the VEX upload sets its analysis of those it also finds.
+
 ## What is detected
 
 By folder and marker files: STM32 HAL/LL, CMSIS Core and Device, OpenBLT,
@@ -751,6 +885,16 @@ library Flashwarden knows.
   updated by hand afterwards are not noticed.
 - **Zephyr scanning has not been run on a real Zephyr build**, only on a
   stand-in with the same layout.
+- Vulnerability matching is only as good as the CPEs and versions: a
+  component with no CPE is looked up only in OSV, which has few embedded C
+  records, and one with neither CPE nor PURL is not looked up. The NVD's
+  version ranges are compared with the component's version; a configuration
+  that applies only on some platform (an AND node) is treated as matching.
+  The online lookups have been tested against stand-ins in the NVD and OSV
+  formats, not yet against the live services from here.
+- The file hints cover a few FreeRTOS vulnerabilities. For any other
+  vulnerability, a version in range is reported as affected unless nothing of
+  the component is linked; your `vex` entries are how to record the rest.
 - Dependencies come from direct `#include` lines.
 - Libraries built from source have no package hash.
 - Each image is scanned on its own; there is no combined product SBOM yet.
@@ -788,7 +932,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.5.2-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.6.0-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM
@@ -832,6 +976,7 @@ packaging/release/make-tarball.sh target/x86_64-unknown-linux-musl/release/flash
 packaging/deb/build-deb.sh target/x86_64-unknown-linux-musl/release/flashwarden amd64 dist/
 packaging/arch/build-arch.sh dist/flashwarden-*-x86_64-linux.tar.gz dist/flashwarden-*-aarch64-linux.tar.gz dist/   # needs docker
 flashwarden validate out/firmware.spdx.json         # SPDX 3.0.1 schema and references, offline
+flashwarden validate out/firmware.cdx.json          # CycloneDX 1.6 schema and references, offline
 spdx3-validate --json out/firmware.spdx.json        # full validation with SHACL, needs spdx.org
 ```
 

@@ -38,7 +38,7 @@ enum Command {
         long_about = "Build, SBOM, SPDX check, compiler warnings, cppcheck (MISRA optional), clang-tidy, complexity, stack usage and licence policy. Exit codes: 0 passed, 1 could not run, 4 a check failed by the policy."
     )]
     Check(CheckArgs),
-    /// Check SPDX 3.0.1 files offline: the official JSON schema and references (and spdx-python-model, if installed)
+    /// Check SPDX 3.0.1 or CycloneDX 1.6 files offline: the official JSON schema and references (and spdx-python-model, if installed)
     Validate(ValidateArgs),
 }
 
@@ -129,6 +129,21 @@ struct ScanArgs {
     /// Read no supplier SBOM, not even one flashwarden.yaml names or the STM32Cube package folder holds
     #[arg(long)]
     no_supplier_sboms: bool,
+    /// Also write the SBOM as CycloneDX 1.6 JSON (firmware.cdx.json), e.g. for Dependency-Track
+    #[arg(long)]
+    cyclonedx: bool,
+    /// Look up known vulnerabilities (NVD by CPE, OSV by repository and tag) and write VEX statements (firmware.vex.cdx.json, firmware.openvex.json); implies --cyclonedx
+    #[arg(long)]
+    cve: bool,
+    /// Look up vulnerabilities from the cache and --cve-data only, with no network; implies --cve
+    #[arg(long)]
+    cve_offline: bool,
+    /// Vulnerability data you downloaded: NVD API 2.0 JSON, OSV JSON, or a folder of OSV files; implies --cve (repeatable)
+    #[arg(long, value_name = "FILE")]
+    cve_data: Vec<PathBuf>,
+    /// Online source for --cve: nvd or osv (repeatable; default both)
+    #[arg(long, value_name = "SOURCE", value_parser = ["nvd", "osv"])]
+    cve_source: Vec<String>,
     #[arg(short, long, default_value = "flashwarden-out")]
     output: PathBuf,
 }
@@ -287,13 +302,28 @@ struct CheckArgs {
     /// For the SBOM: read no supplier SBOM
     #[arg(long)]
     no_supplier_sboms: bool,
+    /// Also write the SBOM as CycloneDX 1.6 JSON (firmware.cdx.json), e.g. for Dependency-Track
+    #[arg(long)]
+    cyclonedx: bool,
+    /// Look up known vulnerabilities of the SBOM's components (NVD by CPE, OSV by repository and tag) and write VEX statements (firmware.vex.cdx.json, firmware.openvex.json); implies --cyclonedx
+    #[arg(long)]
+    cve: bool,
+    /// Look up vulnerabilities from the cache and --cve-data only, with no network; implies --cve
+    #[arg(long)]
+    cve_offline: bool,
+    /// Vulnerability data you downloaded: NVD API 2.0 JSON, OSV JSON, or a folder of OSV files; implies --cve (repeatable)
+    #[arg(long, value_name = "FILE")]
+    cve_data: Vec<PathBuf>,
+    /// Online source for --cve: nvd or osv (repeatable; default both)
+    #[arg(long, value_name = "SOURCE", value_parser = ["nvd", "osv"])]
+    cve_source: Vec<String>,
     #[arg(short, long, default_value = "flashwarden-check")]
     output: PathBuf,
 }
 
 #[derive(Args)]
 struct ValidateArgs {
-    /// SPDX 3.0.1 JSON-LD files
+    /// SPDX 3.0.1 JSON-LD or CycloneDX 1.6 JSON files
     #[arg(required = true)]
     files: Vec<PathBuf>,
     /// Do not run spdx-python-model even if it is installed
@@ -336,6 +366,11 @@ fn scan(a: ScanArgs) -> ExitCode {
         repo_ref: a.repo_ref,
         supplier_sbom: a.supplier_sbom,
         no_supplier_sboms: a.no_supplier_sboms,
+        cyclonedx: a.cyclonedx,
+        cve: a.cve,
+        cve_offline: a.cve_offline,
+        cve_data: a.cve_data,
+        cve_source: a.cve_source,
         output: Some(a.output),
     };
     match commands::run_scan(&options, false) {
@@ -463,6 +498,11 @@ fn run_check(a: CheckArgs) -> ExitCode {
         repo_ref: a.repo_ref,
         supplier_sbom: a.supplier_sbom,
         no_supplier_sboms: a.no_supplier_sboms,
+        cyclonedx: a.cyclonedx,
+        cve: a.cve,
+        cve_offline: a.cve_offline,
+        cve_data: a.cve_data,
+        cve_source: a.cve_source,
     };
     match check::check(&options) {
         Err(e) => error(e),
@@ -479,7 +519,11 @@ fn run_validate(a: ValidateArgs) -> ExitCode {
     let mut failed = false;
     for file in &a.files {
         let report = validate::check_file(file, !a.no_python);
-        let checks = format!("SPDX 3.0.1 JSON schema and references{}", if report.python_model.is_some() { ", spdx-python-model" } else { "" });
+        let checks = if report.format == "cyclonedx" {
+            "CycloneDX 1.6 JSON schema and references".to_string()
+        } else {
+            format!("SPDX 3.0.1 JSON schema and references{}", if report.python_model.is_some() { ", spdx-python-model" } else { "" })
+        };
         if report.problems.is_empty() {
             println!("{}: ok ({checks})", file.display());
         } else {

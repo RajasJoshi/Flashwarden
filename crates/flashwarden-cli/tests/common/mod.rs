@@ -145,6 +145,8 @@ impl T {
                 .replace(&format!("flashwarden {version}"), &format!("flashwarden {}", env!("CARGO_PKG_VERSION")))
                 .replace(&format!("Flashwarden {version}"), &format!("Flashwarden {}", env!("CARGO_PKG_VERSION")))
                 .replace(&format!("\"flashwarden\": \"{version}\""), &format!("\"flashwarden\": \"{}\"", env!("CARGO_PKG_VERSION")));
+            // 0.6.0 writes FreeRTOS's CPE with part "a", as the NVD lists it (was "o").
+            let other = other.replace("cpe:2.3:o:amazon:freertos:", "cpe:2.3:a:amazon:freertos:");
             // SARIF names the tool's version in its driver.
             let other = if name.ends_with(".sarif") {
                 other.replace(&format!("\"version\": \"{version}\""), &format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION")))

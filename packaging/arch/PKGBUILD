@@ -4,7 +4,7 @@
 # PKGBUILD and the x86_64 .pkg.tar.zst to the GitHub release. To build it
 # yourself: put this PKGBUILD in an empty folder and run `makepkg -si`.
 pkgname=flashwarden
-pkgver=0.5.2
+pkgver=0.6.0
 pkgrel=1
 pkgdesc="Firmware SBOM and code checks for microcontrollers (SPDX 3.0.1 from STM32CubeIDE, Make, CMake and Zephyr builds)"
 arch=(x86_64 aarch64)
@@ -21,6 +21,7 @@ optdepends=(
   'cppcheck: static analysis and MISRA addon in flashwarden check'
   'clang: clang-tidy checks and complexity in flashwarden check'
   'git: commit and version from git in the SBOM'
+  'curl: online vulnerability lookups (scan --cve)'
 )
 options=(!strip !debug)
 source_x86_64=("$pkgname-$pkgver-x86_64-linux.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver-x86_64-linux.tar.gz")

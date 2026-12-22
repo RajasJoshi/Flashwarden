@@ -166,7 +166,7 @@ fn explicit_root_names_the_tree_and_keeps_what_its_files_say() {
     declared[0].supplier = Some("Us".into());
     let found = identify::find_component(&source, &none(), &declared).unwrap();
     assert_eq!((found.name.as_str(), found.version.as_deref(), found.version_from.as_deref()), ("our-rtos", Some("10.3.1"), Some("files")));
-    assert!(found.cpe.as_deref().unwrap().starts_with("cpe:2.3:o:amazon:freertos:10.3.1:"));
+    assert!(found.cpe.as_deref().unwrap().starts_with("cpe:2.3:a:amazon:freertos:10.3.1:"));
     let pinned = identify::find_component(&source, &none(), &explicit(&root, "vendored-rtos", "our-rtos", Some("10.4.0"))).unwrap();
     assert_eq!(pinned.version.as_deref(), Some("10.4.0"));
     assert!(pinned.cpe.as_deref().unwrap().contains(":10.4.0:"));

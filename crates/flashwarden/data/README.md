@@ -7,3 +7,13 @@
   `v3.0.1/rdf/schema.json`, published at https://spdx.org/schema/3.0.1/spdx-json-schema.json),
   SHA-256 `19d65705ee474fb99467b5e006e05cab61b561974da34ff0e4a188bcf039387c`.
   The SPDX specification is under the Community Specification License 1.0.
+- `cyclonedx/bom-1.6.schema.json`, `cyclonedx/spdx.schema.json`,
+  `cyclonedx/jsf-0.82.schema.json`: the official CycloneDX 1.6 JSON schema and
+  the two schemas it refers to, unchanged, from
+  https://github.com/CycloneDX/specification (branch `master`, folder
+  `schema/`, taken on 2026-12-22), SHA-256 `18f57f74…` (bom-1.6), `4b345e23…`
+  (spdx), `8bae002c…` (jsf). The CycloneDX specification is under the Apache
+  License 2.0.
+- `vex-hints.json`: Flashwarden's own list of the source files a few known
+  vulnerabilities are in, so that the linker map can show whether that code is
+  in the image. It is not a vulnerability database.

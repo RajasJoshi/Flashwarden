@@ -2,6 +2,64 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.6.0 (2026-12-22)
+
+CycloneDX export, known vulnerabilities (CVEs) and VEX: Flashwarden is a CVE
+checker as well as an SBOM tool.
+
+- CycloneDX: `--cyclonedx` (on `scan` and `check`) also writes the SBOM as
+  CycloneDX 1.6 JSON, `firmware.cdx.json`, for Dependency-Track and other
+  CycloneDX tools: PURL, CPE, hashes, licences (declared or concluded), supplier,
+  dependencies, upstream as pedigree, and Flashwarden's markings as
+  `flashwarden:` properties (CVE check `automatic` or `by hand`, binary-only,
+  evidence level, bytes linked, origin). Its serial number comes from the build,
+  so the same build gives the same document. `flashwarden validate` now checks
+  CycloneDX 1.6 files too, against the official schema (bundled) and their
+  references.
+- Known vulnerabilities: `--cve` (implies `--cyclonedx`) looks them up for
+  every third-party and toolchain component: in the NVD by CPE (one query per
+  vendor and product, version ranges compared here; `NVD_API_KEY` optional,
+  passed to curl on standard input) and in OSV by GitHub repository and release
+  tag, or by the upstream commit a copy matched with `--repo`. No database is
+  bundled: answers are cached in `$XDG_CACHE_HOME/flashwarden/vulnerabilities`
+  for 24 hours and used when a source cannot be reached; `--cve-offline` uses
+  only the cache and `--cve-data`; `--cve-data FILE` (repeatable) reads NVD API
+  2.0 JSON, NVD 2.0 feeds, OSV records or folders of them; `--cve-source nvd|osv`
+  limits the online sources. Online lookups need curl.
+- VEX: each match is a statement (affected, not_affected with a
+  justification, under_investigation, fixed), written to `summary.md` ("Known
+  vulnerabilities"), `scan.json` (`vulnerabilities`), `firmware.vex.cdx.json`
+  (CycloneDX 1.6 VEX, with the bom-refs of `firmware.cdx.json`) and
+  `firmware.openvex.json` (OpenVEX 0.2.0). The linker map decides what it can:
+  `data/vex-hints.json` names the source files of a few known FreeRTOS
+  vulnerabilities, so FreeRTOS 10.0.1 with `queue.c` and `heap_4.c` linked
+  shows CVE-2021-31571 and CVE-2021-32020 as affected, CVE-2021-31572 as not
+  affected when `stream_buffer.c` is not linked, and the 2018 FreeRTOS+TCP
+  vulnerabilities as not affected without FreeRTOS+TCP. A component compiled
+  but not linked is not affected. Binary-only components and components with
+  no version are under investigation, never clean; a component with no version
+  gets all known vulnerabilities of its product to check. Otherwise a version
+  in range is affected, with the version that fixes it. Components that could
+  not be looked up are listed as not looked up.
+- `vex` in `flashwarden.yaml`: your verdict on a vulnerability (`id`, optional
+  `component`, `status`, `justification` with not_affected, required `reason`)
+  overrides Flashwarden's and goes into every VEX file; OpenVEX and CycloneDX
+  justifications are both accepted. An entry with a component that no source
+  lists is stated anyway.
+- `check`: `--cyclonedx`, `--cve`, `--cve-offline`, `--cve-data`,
+  `--cve-source`; policy `vulnerabilities: {check, data}` and
+  `fail_on: vulnerabilities: none|affected|under_investigation` (default none:
+  reported, not failed). A `vulnerabilities` step, a section in `report.md`, and
+  findings (error for affected, warning for to check) in `report.json` and
+  `findings.sarif`. GitHub Action inputs `cyclonedx`, `cve`, `cve-data` and
+  outputs `cyclonedx`, `vex`.
+- FreeRTOS's CPE is now `cpe:2.3:a:amazon:freertos:...` (part `a`, as the NVD
+  lists it; it was `o`), so that Dependency-Track and other CPE matchers find
+  its CVEs. CPEs are compared without the part when Flashwarden matches.
+- Without the new options, every output is as in 0.5.2 apart from that CPE.
+  CI compares with the v0.5.2 release. The Arch package suggests curl, the
+  .deb too.
+
 ## 0.5.2 (2026-12-22)
 
 Supplier SBOMs, binary-only components and folders out of scope, and `check`

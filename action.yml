@@ -4,7 +4,7 @@
 # SPDX 3.0.1 SBOM, checks it and runs the code checks on the files the build
 # compiled. See README.md, "Firmware check".
 name: Flashwarden firmware check
-description: Build an STM32CubeIDE, Make or CMake firmware project, write its SPDX 3.0.1 SBOM and run code quality checks
+description: Build an STM32CubeIDE, Make or CMake firmware project, write its SPDX 3.0.1 (and CycloneDX) SBOM, check known vulnerabilities and run code quality checks
 author: Rajas Joshi
 branding:
   icon: shield
@@ -43,6 +43,15 @@ inputs:
     default: ""
   supplier-sbom:
     description: Supplier SBOM files (CycloneDX JSON, such as ST's sbom_cdx.json), one per line, relative to the workspace
+    default: ""
+  cyclonedx:
+    description: Also write the SBOM as CycloneDX 1.6 (sbom/firmware.cdx.json)
+    default: "false"
+  cve:
+    description: Look up known vulnerabilities (NVD, OSV) and write VEX (implies cyclonedx); an NVD API key in the job's NVD_API_KEY environment variable makes it faster
+    default: "false"
+  cve-data:
+    description: Vulnerability data files (NVD API 2.0 JSON, OSV JSON, or folders of OSV files), one per line, relative to the workspace; implies cve
     default: ""
   arm-toolchain:
     description: Arm GNU toolchain release for carlosperate/arm-none-eabi-gcc-action, or "apt" for Ubuntu's package
@@ -88,6 +97,12 @@ outputs:
   report:
     description: Path of report.json
     value: ${{ steps.check.outputs.report }}
+  cyclonedx:
+    description: Path of firmware.cdx.json, or empty when it was not written
+    value: ${{ steps.check.outputs.cyclonedx }}
+  vex:
+    description: Path of firmware.vex.cdx.json (CycloneDX VEX), or empty when no vulnerability check ran
+    value: ${{ steps.check.outputs.vex }}
 
 runs:
   using: composite
@@ -166,6 +181,9 @@ runs:
         REPOS: ${{ inputs.repo }}
         REPO_REFS: ${{ inputs.repo-ref }}
         SUPPLIER_SBOMS: ${{ inputs.supplier-sbom }}
+        CYCLONEDX: ${{ inputs.cyclonedx }}
+        CVE: ${{ inputs.cve }}
+        CVE_DATA: ${{ inputs.cve-data }}
         OUTPUT: ${{ inputs.output }}
         BUILD_ID: ${{ inputs.build-id }}
         UPLOAD_EVIDENCE: ${{ inputs.upload-evidence }}
@@ -193,6 +211,11 @@ runs:
         while IFS= read -r line; do
           [ -n "$line" ] && args+=(--supplier-sbom "$line")
         done <<< "$SUPPLIER_SBOMS"
+        [ "$CYCLONEDX" = true ] && args+=(--cyclonedx)
+        [ "$CVE" = true ] && args+=(--cve)
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--cve-data "$line")
+        done <<< "$CVE_DATA"
         set +e
         "$RUNNER_TEMP/flashwarden-bin/flashwarden" "${args[@]}" > "$RUNNER_TEMP/flashwarden-check.log"
         code=$?
@@ -204,6 +227,8 @@ runs:
           echo "result=$result"
           echo "sbom=$OUTPUT/sbom/firmware.spdx.json"
           echo "report=$OUTPUT/report.json"
+          if [ -f "$OUTPUT/sbom/firmware.cdx.json" ]; then echo "cyclonedx=$OUTPUT/sbom/firmware.cdx.json"; else echo "cyclonedx="; fi
+          if [ -f "$OUTPUT/sbom/firmware.vex.cdx.json" ]; then echo "vex=$OUTPUT/sbom/firmware.vex.cdx.json"; else echo "vex="; fi
         } >> "$GITHUB_OUTPUT"
         if [ -f "$OUTPUT/report.md" ]; then
           cat "$OUTPUT/report.md" >> "$GITHUB_STEP_SUMMARY"
