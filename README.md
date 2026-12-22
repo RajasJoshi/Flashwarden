@@ -28,9 +28,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.5.1-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.5.1_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.5.1_amd64.deb` |
-| `flashwarden-0.5.1-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.5.1-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.5.2-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.5.2_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.5.2_amd64.deb` |
+| `flashwarden-0.5.2-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.5.2-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -43,7 +43,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.5.1 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.5.2 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -88,6 +88,8 @@ flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-
 | `--libraries PATH` | A library file, or a folder of them, such as one your team shares; used beside your own (repeatable) |
 | `--repo NAME=URL\|DIR` | Compare the copied library `NAME` with that git repository's history (see [Matching a copy with its upstream repository](#matching-a-copy-with-its-upstream-repository)); repeatable |
 | `--repo-ref NAME=REF` | The branch, tag or commit of `NAME`'s repository to read (default: its `HEAD`) |
+| `--supplier-sbom FILE` | A supplier's own SBOM, such as ST's `sbom_cdx.json` (CycloneDX JSON), used for the versions and identifiers of its components (see [Supplier SBOMs](#supplier-sboms)); repeatable |
+| `--no-supplier-sboms` | Read no supplier SBOM, not even one `flashwarden.yaml` names or the STM32Cube package folder holds |
 
 Exit codes: `0` complete, `1` error, `2` SBOM written but evidence is missing,
 `3` `--strict` check failed (all files are still written; the reasons are in
@@ -174,7 +176,9 @@ make goal. For **CMake**, `--source` configures a new build folder with
 (such as `-DCMAKE_TOOLCHAIN_FILE=cmake/arm-none-eabi.cmake`); an existing
 folder is reconfigured only to turn the compile commands on, if they are off.
 The policy, `flashwarden.yaml` and `.clang-tidy` are read from the source
-folder. `--map` and `--elf` are passed to the scan.
+folder. `--map` and `--elf` are passed to the scan, and so are `--repo
+NAME=URL|DIR`, `--repo-ref NAME=REF`, `--supplier-sbom FILE` and
+`--no-supplier-sboms`, which work as in `flashwarden scan`.
 
 It writes `flashwarden-check/` (`-o` changes it): `report.md`, `report.json`,
 `findings.sarif` (for GitHub code scanning or an IDE), `build.log`,
@@ -239,6 +243,8 @@ left out of the artifact (it lists your files and hashes) unless
 scanning. Inputs: `build-system` (`cubeide`, `make` or `cmake`), `project`
 (the project folder, or the CMake build folder), `source` (CMake: the folder
 with `CMakeLists.txt`), `target`, `config`, `policy`, `path-map`, `baseline`,
+`repo` and `repo-ref` (`NAME=URL` and `NAME=REF` lines, as `--repo` and
+`--repo-ref`), `supplier-sbom` (SBOM files, one per line),
 `build-id`, `arm-toolchain`, `output`, `artifact-name`, `upload-evidence`,
 `sarif`, `fail`, `install`; `python-version` is still accepted but no longer
 used. Outputs: `result`, `exit-code`, `sbom`, `report`. For
@@ -282,7 +288,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.5.1" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.5.2" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -364,6 +370,20 @@ the details; `--replace` starts the hashes over. With `--evidence`, only files
 the build compiled are recorded and the folder name defaults to the library's
 name; add `--folder-name ctr_lib` for others.
 
+**Binary-only libraries.** A vendor library that comes as a `.a` file (or an
+object file) with no source is recorded by its file name and SHA-256:
+
+```fish
+flashwarden library vendor_dsp --archive ~/vendor/lib/libvendor_dsp.a \
+    --version 4.1 --supplier "Vendor Inc" --license LicenseRef-Vendor-EULA
+```
+
+The library file then has `archives:` (file name: SHA-256) and no folder
+names. When the linker uses a library or object file with that SHA-256, the
+scan names it from your list, with its version, supplier, licence and
+identifiers (evidence `declared`). A file of the same name with another
+SHA-256 is a warning (another build of it), and is not named.
+
 A team can keep a shared library folder in git and point to it with
 `libraries:` in `defaults.yaml` or `--libraries PATH`. Two libraries of the same
 name in the lists in use are an error.
@@ -437,7 +457,19 @@ images, it can hold:
   (`in-image` or `separately`). With `file`, the declared SHA-256 is checked
   against it; a mismatch counts as missing evidence. When `file` is a library
   the linker used, the entry describes that library instead of adding a second
-  one.
+  one. An entry with only `sha256` describes the linked library or object file
+  with that SHA-256, wherever it sits (handy in CI, where paths differ).
+- **`out_of_scope`**: folders whose compiled files are not part of the product,
+  such as unit tests or host tools built with the firmware, each a path
+  (relative to the file) or `{path: Tests/, reason: unit tests}`. Their
+  compiled files that are not in the image are left out of the SBOM, of
+  `evidence.json` and, with the default `scope: first-party`, of `check`'s
+  code checks; `summary.md` lists the folders
+  under "Left out of scope" and the SBOM notes them. Files of such a folder
+  that are in the image stay in the SBOM, with a warning, since leaving them
+  out would make the SBOM wrong. A folder with no compiled file is a warning.
+- **`supplier_sboms`**: supplier SBOM files, relative to the file (see
+  [Supplier SBOMs](#supplier-sboms)).
 - **`variant`**: the product variant.
 - **`copyright_holders`**: names in copyright lines that mean the code is yours
   (your company, your own name). A folder of your code whose copyright lines name
@@ -451,7 +483,8 @@ Every component carries one, in the SBOM, `summary.md` and `evidence.json`:
 | --- | --- |
 | `observed` | Name and version read by the tool: the library's own files, build metadata, git, the ELF, or the CubeMX `.ioc` |
 | `declared` | Name or version taken from `flashwarden.yaml` or your library list |
-| `package` | Version is that of the firmware package or generator the `.ioc` names (STM32Cube FW package, STM32CubeMX), not read from the component's own files |
+| `supplier` | Version is the one the supplier's own SBOM states for it (ST's `sbom_cdx.json`), not read from its files |
+| `package` | Version is that of the firmware package or generator the `.ioc` names (STM32Cube FW package, STM32CubeMX), or read from the package's own copy of the driver (`version_from: package-files`), not from the component's own files |
 | `inferred` | Version worked out by comparing the files with upstream history; confirm it and set it in `flashwarden.yaml` |
 | `partial` | Version unknown, or named only from its folder or file name |
 | `none` | Unclassified files |
@@ -583,6 +616,67 @@ relationship to CMSIS-FreeRTOS. Arm's own version of the files is still not
 known; a note says so, and whether the `.ioc` enables FreeRTOS. A wrapper
 elsewhere keeps no version.
 
+## Supplier SBOMs
+
+ST puts a CycloneDX SBOM, `sbom_cdx.json`, at the root of each STM32Cube
+firmware package (STM32CubeF3, F4, C0, H5, U5, WBA, N6 and others, as published
+on GitHub and in the package download). It lists the versions of the drivers
+in the package, such as `STM32F3xx_HAL_Driver 1.5.9` and `STM32F3xx CMSIS
+2.3.9`, which an LL-only project's files do not state. ST publishes no SPDX
+SBOM; Flashwarden reads CycloneDX JSON (1.4 to 1.6) from any supplier.
+
+Where Flashwarden finds it:
+
+1. `--supplier-sbom FILE` (repeatable), on `scan` and `check`.
+2. `supplier_sboms:` in `flashwarden.yaml`.
+3. On its own: when the `.ioc` names `STM32Cube FW_F3 V1.12.0`, the package
+   folder `STM32Cube_FW_F3_V1.12.0` in your STM32Cube repository (the folder
+   STM32CubeIDE and STM32CubeMX download packages into:
+   `$STM32CUBE_REPOSITORY`, else `~/STM32Cube/Repository`). Without it, the scan
+   prints a note saying where to get the file.
+
+`--no-supplier-sboms` turns all three off.
+
+How it is used. A supplier SBOM is the supplier's claim, not evidence of what
+you compiled, so:
+
+- An SBOM for another package than the `.ioc` names (another family or
+  version) is not used, with a warning.
+- A version read from a component's own files always wins. If the SBOM
+  disagrees with one, it is not used to set any version in that scan, with a
+  warning that it may be out of date. (ST's SBOM in STM32CubeF3 1.12.0 says
+  HAL 1.5.8 and CMSIS Device 2.3.8, while the package ships 1.5.9 and 2.3.9.)
+- The STM32 HAL/LL driver and CMSIS Device take the SBOM's version when their
+  files state none, instead of the package version from the `.ioc` (evidence
+  `supplier`, `version_from: supplier-sbom`), with the PURL of ST's own
+  repository for the driver (`pkg:github/STMicroelectronics/stm32f3xx-hal-driver@v1.5.9`).
+- When the STM32Cube package folder itself is on your machine, the version
+  macros in its own copy of the driver (`stm32f3xx_hal.c`, `stm32f3xx.h`) are
+  read and preferred, as long as every file of your copy that the package has
+  is identical to the package's (`version_from: package-files`, evidence
+  `package`). This also works when the package has no SBOM.
+- Other components the SBOM names (FreeRTOS, FatFs, lwIP, Mbed TLS, ThreadX,
+  MCUboot) are compared with: a matching version adds the SBOM's PURL and CPE
+  where the component has none; their versions are never set from it. CMSIS_5
+  is noted only, since its pack version is not the CMSIS-Core version.
+- A component with no licence takes the SBOM's (ST's licence agreements as
+  `LicenseRef-ST-SLA0044` and so on).
+
+`summary.md` names each supplier SBOM and what it was used for, `scan.json`
+has `supplier_sboms` and a component's `supplier_sbom` entry, and the SBOM
+notes the file's name and SHA-256.
+
+## Binary-only components
+
+Prebuilt libraries and object files the linker used, and binaries declared
+under `opaque`, have no source in the build. `summary.md` lists them under
+"Binary-only components" with file, SHA-256, version and where they are
+declared (`flashwarden.yaml`, your library list, or not declared); `scan.json`
+marks them `binary_only` with `sha256` and `declared_by`, and the SBOM notes
+that a vulnerability check can match only their declared version and
+identifiers, not what of them is linked. Toolchain libraries (libgcc, newlib,
+libstdc++) are named and versioned from the toolchain instead.
+
 ## What is detected
 
 By folder and marker files: STM32 HAL/LL, CMSIS Core and Device, OpenBLT,
@@ -640,6 +734,13 @@ library Flashwarden knows.
   change matters for security.
 - Opaque components are taken on your word. Only the SHA-256 of `file` is
   checked, when you give one.
+- A supplier SBOM is taken on the supplier's word for the drivers whose files
+  state no version, unless the package folder is there to read. It is checked
+  against the versions the files do state, and against the package the
+  `.ioc` names; nothing else in it can be checked (ST's SBOMs have no file
+  hashes).
+- Folders out of scope are left out by their compiled files' paths; a file
+  compiled from elsewhere into the same object is not noticed.
 - An evidence level says where a version came from, not that the files match
   that release.
 - MCUboot copied into a project usually carries no version. It is reported as
@@ -687,7 +788,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.5.1-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.5.2-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM

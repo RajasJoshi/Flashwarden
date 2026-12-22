@@ -15,7 +15,7 @@ use crate::fingerprints::{self, Package};
 use crate::identify::{self, Found};
 use crate::libraries::{self, Library};
 use crate::settings::Config;
-use crate::{gnu, upstream, util, Result};
+use crate::{gnu, supplier, upstream, util, Result};
 
 #[derive(Clone, Debug)]
 pub struct File {
@@ -51,7 +51,7 @@ pub fn merge_linked(a: Option<bool>, b: Option<bool>) -> Option<bool> {
     Some(false)
 }
 
-pub const EVIDENCE_LEVELS: [&str; 6] = ["observed", "declared", "package", "inferred", "partial", "none"];
+pub const EVIDENCE_LEVELS: [&str; 7] = ["observed", "declared", "supplier", "package", "inferred", "partial", "none"];
 const DECLARED_FROM: [&str; 2] = ["settings", "library-list"];
 
 #[derive(Clone, Debug, Default)]
@@ -109,6 +109,8 @@ pub struct Component {
     /// A copy whose files differ from the copy recorded in your library list,
     /// or from the upstream version it matches.
     pub modified: Option<Modified>,
+    /// Its entry in a supplier SBOM (0.5.2).
+    pub supplier_sbom: Option<supplier::Matched>,
 }
 
 /// A copied library changed after it was copied.
@@ -143,7 +145,8 @@ impl Component {
     }
 
     /// observed: read by the tool; declared: taken from flashwarden.yaml or
-    /// your library list; package: the version is that of the firmware
+    /// your library list; supplier: the version is the one the supplier's own
+    /// SBOM states (ST's sbom_cdx.json); package: the version is that of the firmware
     /// package or generator the project names (the .ioc), not read from the
     /// component's own files; inferred: version worked out by comparing its
     /// files with upstream; partial: version unknown or named only from its
@@ -162,7 +165,10 @@ impl Component {
         if DECLARED_FROM.contains(&self.identity_from.as_str()) || DECLARED_FROM.contains(&vf) {
             return "declared";
         }
-        if vf == "ioc" {
+        if vf == "supplier-sbom" {
+            return "supplier";
+        }
+        if vf == "ioc" || vf == "package-files" {
             return "package";
         }
         "observed"
@@ -185,6 +191,23 @@ impl Component {
             text += &format!(" on {on}");
         }
         Some(text)
+    }
+
+    /// A library or image with no source in the build: a vendor's prebuilt
+    /// library or object the linker used, or a binary declared under 'opaque'.
+    /// A vulnerability check can match only its declared version and
+    /// identifiers, never what of it is linked (0.5.2).
+    pub fn binary_only(&self) -> bool {
+        self.category == "prebuilt" || self.category == "opaque"
+    }
+
+    /// Where a binary-only component is described.
+    pub fn declared_by(&self) -> &'static str {
+        match self.identity_from.as_str() {
+            "settings" => "flashwarden.yaml",
+            "library-list" => "library list",
+            _ => "not declared: named from its file name",
+        }
     }
 
     /// automatic: it has a version a vulnerability database can be matched
@@ -273,6 +296,7 @@ impl Component {
             "license-file" => "LICENSE file",
             "library-list" => "library list",
             "upstream" => "upstream LICENSE file",
+            "supplier-sbom" => "supplier SBOM",
             "defaults" => "defaults.yaml",
             "cli" => "--license",
             _ => "package",
@@ -396,6 +420,25 @@ pub struct Inventory {
     pub license: Option<String>,
     /// Library list entries that were found.
     pub libraries: Vec<LibraryRow>,
+    /// Supplier SBOMs read, and what they were used for (0.5.2).
+    pub supplier_sboms: Vec<supplier::Used>,
+    /// Folders left out of scope (0.5.2).
+    pub out_of_scope: Vec<OutOfScopeRow>,
+    /// Tips for the person running the scan: printed, never written to a file.
+    pub hints: Vec<String>,
+}
+
+/// A folder flashwarden.yaml leaves out of scope, and what that did.
+#[derive(Clone, Debug, Default)]
+pub struct OutOfScopeRow {
+    pub folder: String,
+    pub reason: Option<String>,
+    /// Compiled files left out: not in the image.
+    pub left_out: usize,
+    /// Its files in the image, kept in the SBOM.
+    pub kept: usize,
+    /// No linker map: whether its files are in the image is not known.
+    pub unknown: bool,
 }
 
 pub fn sha256(path: &Path) -> String {
@@ -1022,6 +1065,123 @@ fn library_roots(
     matches
 }
 
+/// Compiled files in the folders flashwarden.yaml leaves out of scope that
+/// are not in the image, and a row per folder. Files of such a folder that
+/// are in the image stay in the SBOM, with a warning.
+fn out_of_scope_files(build: &Build, config: &Config, base: &Path, warnings: &mut Vec<String>) -> (HashSet<PathBuf>, Vec<OutOfScopeRow>) {
+    if config.out_of_scope.is_empty() {
+        return (HashSet::new(), Vec::new());
+    }
+    let roots: Vec<PathBuf> = config.out_of_scope.iter().map(|o| util::resolve(&base.join(&o.path))).collect();
+    let mut seen: Vec<BTreeSet<PathBuf>> = vec![BTreeSet::new(); roots.len()];
+    let mut kept: Vec<BTreeSet<PathBuf>> = vec![BTreeSet::new(); roots.len()];
+    let mut unknown = vec![false; roots.len()];
+    for unit in &build.units {
+        let Some(source) = &unit.source else { continue };
+        let linked = unit.linked_bytes.map(|b| b > 0);
+        for path in std::iter::once(source).chain(unit.headers.iter()) {
+            // the deepest folder that holds it
+            let Some(r) = roots.iter().enumerate().filter(|(_, r)| util::inside(path, r)).max_by_key(|(_, r)| r.components().count()).map(|(i, _)| i) else {
+                continue;
+            };
+            seen[r].insert(path.clone());
+            match linked {
+                Some(true) => {
+                    kept[r].insert(path.clone());
+                }
+                None => unknown[r] = true,
+                Some(false) => {}
+            }
+        }
+    }
+    let mut excluded = HashSet::new();
+    let mut rows = Vec::new();
+    for (i, entry) in config.out_of_scope.iter().enumerate() {
+        let left: Vec<&PathBuf> = seen[i].difference(&kept[i]).collect();
+        excluded.extend(left.iter().map(|p| (*p).clone()));
+        if seen[i].is_empty() {
+            warnings.push(format!("out_of_scope {}: no compiled file is in it", entry.path));
+        }
+        if !kept[i].is_empty() {
+            warnings.push(format!(
+                "out_of_scope {}: {} of its compiled file(s) are in the image, so they stay in the SBOM; only what is not in the image is left out",
+                entry.path,
+                kept[i].len()
+            ));
+        }
+        if unknown[i] {
+            warnings.push(format!(
+                "out_of_scope {}: there is no linker map, so whether its files are in the image is not known; they are left out as asked",
+                entry.path
+            ));
+        }
+        rows.push(OutOfScopeRow { folder: entry.path.clone(), reason: entry.reason.clone(), left_out: left.len(), kept: kept[i].len(), unknown: unknown[i] });
+    }
+    (excluded, rows)
+}
+
+/// Prebuilt libraries the linker used that your library list records by
+/// their SHA-256 ('archives', written by 'flashwarden library NAME --archive FILE').
+fn binary_libraries(listed: &[Library], arena: &mut [Component], components: &[usize], warnings: &mut Vec<String>) {
+    let binaries: Vec<&Library> = listed.iter().filter(|l| !l.archives.is_empty()).collect();
+    if binaries.is_empty() {
+        return;
+    }
+    for &i in components {
+        let comp = &mut arena[i];
+        if comp.category != "prebuilt" || comp.identity_from != "location" {
+            continue;
+        }
+        let Some(file) = comp.archive.clone() else { continue };
+        let by_hash = comp.sha256.as_ref().and_then(|sha| binaries.iter().find(|l| l.archives.values().any(|v| v.contains(sha))));
+        let Some(lib) = by_hash.copied() else {
+            if let Some(lib) = binaries.iter().find(|l| l.archives.contains_key(&file)) {
+                let why = if comp.sha256.is_some() {
+                    "but a different SHA-256: another build of it"
+                } else {
+                    "but the file is not on this machine, so its SHA-256 could not be compared"
+                };
+                warnings.push(format!(
+                    "{file}: named like the archive your library list records for {} ({}), {why}; record it with 'flashwarden library {} --archive FILE' if it is the same library",
+                    lib.name,
+                    util::shown(&lib.declared_in),
+                    lib.name
+                ));
+            }
+            continue;
+        };
+        comp.name = lib.name.clone();
+        comp.identity_from = "library-list".into();
+        comp.version = lib.version.clone();
+        comp.version_from = lib.version.as_ref().map(|_| "library-list".into());
+        if lib.supplier.is_some() {
+            comp.supplier = lib.supplier.clone();
+        }
+        if lib.purl.is_some() {
+            comp.purl = lib.purl.clone();
+        }
+        if lib.cpe.is_some() {
+            comp.cpe = lib.cpe.clone();
+        }
+        if let Some(l) = &lib.license {
+            comp.package_license = Some(l.clone());
+            comp.package_license_from = Some("library-list".into());
+            comp.default_license = None;
+            comp.license_detail = None;
+        }
+        match &lib.source {
+            Some(s) if s.starts_with("http://") || s.starts_with("https://") => comp.download = Some(s.clone()),
+            other => comp.source_info = other.clone(),
+        }
+        comp.copied_on = lib.copied_on.clone();
+        comp.notes.retain(|n| !n.contains("named only") && !n.contains("named from its file name"));
+        comp.notes.push(format!("recognised from your library list ({}): {file} has a SHA-256 recorded there", util::shown(&lib.declared_in)));
+        if comp.version.is_none() {
+            warnings.push(format!("{}: version unknown", comp.name));
+        }
+    }
+}
+
 /// Components declared in flashwarden.yaml that the build cannot show: radio
 /// stacks, a bootloader flashed on its own, prebuilt libraries.
 fn opaque(
@@ -1045,10 +1205,17 @@ fn opaque(
             }
         }
         // A prebuilt library the linker used is the same component: describe it.
-        let library = path.as_ref().and_then(|p| {
-            let file_name = util::name(p);
-            components.iter().find(|&&i| arena[i].archive.as_deref() == Some(file_name.as_str())).copied()
-        });
+        // It is found by its file name, or by the SHA-256 given (0.5.2).
+        let library = path
+            .as_ref()
+            .and_then(|p| {
+                let file_name = util::name(p);
+                components.iter().find(|&&i| arena[i].archive.as_deref() == Some(file_name.as_str())).copied()
+            })
+            .or_else(|| {
+                let wanted = actual.as_ref().or(entry.sha256.as_ref())?;
+                components.iter().find(|&&i| arena[i].archive.is_some() && arena[i].sha256.as_ref() == Some(wanted)).copied()
+            });
         let index = match library {
             Some(i) => {
                 let comp = &mut arena[i];
@@ -1507,6 +1674,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
 
     // The files the build compiled, as the scan sees them.
     let build_dir = build.build_dir.clone();
+    let (excluded, out_of_scope) = out_of_scope_files(build, config, &base, &mut warnings);
     let mut compiled: Vec<(usize, PathBuf, &str)> = Vec::new(); // unit, path, kind
     for (u, unit) in build.units.iter().enumerate() {
         let Some(source) = &unit.source else { continue };
@@ -1514,7 +1682,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
             continue; // generated by the build system
         }
         for (path, kind) in std::iter::once((source, "source")).chain(unit.headers.iter().map(|h| (h, "header"))) {
-            if !path.is_file() || is_toolchain(path) {
+            if !path.is_file() || is_toolchain(path) || excluded.contains(path) {
                 continue;
             }
             if util::inside(path, &build_dir) && !util::inside(&project, &build_dir) {
@@ -1558,7 +1726,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
         let linked = unit.linked_bytes.map(|b| b > 0);
         let mut owner: IndexMap<PathBuf, usize> = IndexMap::new();
         for (path, kind) in std::iter::once((source, "source")).chain(unit.headers.iter().map(|h| (h, "header"))) {
-            if !path.is_file() || is_toolchain(path) {
+            if !path.is_file() || is_toolchain(path) || excluded.contains(path) {
                 continue;
             }
             if util::inside(path, &build_dir) && !util::inside(&project, &build_dir) {
@@ -1583,7 +1751,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
                 }
             }
         }
-        if let Some(bytes) = unit.linked_bytes {
+        if let Some(bytes) = unit.linked_bytes.filter(|_| !excluded.contains(source)) {
             let comp = if source.is_file() { placer.place(source).0 } else { placer.unknown };
             let c = &mut placer.arena[comp];
             c.linked_bytes = Some(c.linked_bytes.unwrap_or(0) + bytes);
@@ -1675,6 +1843,9 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
     }
 
     ioc_versions(build, &mut arena, &components);
+    let mut hints = Vec::new();
+    let (sboms, package) = supplier::gather(build, config, &mut warnings, &mut hints)?;
+    let supplier_sboms = supplier::apply(build, &sboms, package.as_deref(), &mut arena, &components, &mut warnings);
     let mut repos_used: HashSet<String> = HashSet::new();
 
     let used_roots: HashSet<&PathBuf> = third.iter().filter(|(_, &i)| !arena[i].files.is_empty()).map(|((_, r), _)| r).collect();
@@ -1803,6 +1974,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
     }
     let added = loose_objects(build, &mut arena, &components, &mut warnings);
     components.extend(added);
+    binary_libraries(&config.libraries, &mut arena, &components, &mut warnings);
     let added = opaque(config, &base, &mut arena, &components, &mut warnings, &mut incomplete);
     components.extend(added);
 
@@ -1910,6 +2082,9 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
         settings_from: config.from.clone(),
         license: config.license.clone(),
         libraries,
+        supplier_sboms,
+        out_of_scope,
+        hints,
         ..Default::default()
     })
 }

@@ -169,6 +169,15 @@ fn hal(d: &Path) -> Option<Found> {
     )
 }
 
+/// An STM32 HAL/LL driver or CMSIS Device folder, with the version its files
+/// state: for reading the drivers of an STM32Cube package (0.5.2).
+pub fn st_driver(d: &Path) -> Option<Found> {
+    if !d.is_dir() {
+        return None;
+    }
+    hal(d).or_else(|| cmsis_device(d))
+}
+
 fn cmsis_device(d: &Path) -> Option<Found> {
     let fam = fullmatch(r"STM32(\w+?)xx", &util::name(d))?.remove(0);
     let parent = d.parent()?;

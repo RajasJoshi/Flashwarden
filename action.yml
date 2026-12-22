@@ -35,6 +35,15 @@ inputs:
   baseline:
     description: Baseline file of accepted findings (default from the policy)
     default: ""
+  repo:
+    description: NAME=URL lines (or NAME=DIR, relative to the workspace) - compare the copied library NAME with that git repository's history for the SBOM, as scan --repo
+    default: ""
+  repo-ref:
+    description: NAME=REF lines - the branch, tag or commit of NAME's repo to read (default HEAD)
+    default: ""
+  supplier-sbom:
+    description: Supplier SBOM files (CycloneDX JSON, such as ST's sbom_cdx.json), one per line, relative to the workspace
+    default: ""
   arm-toolchain:
     description: Arm GNU toolchain release for carlosperate/arm-none-eabi-gcc-action, or "apt" for Ubuntu's package
     default: "14.3.Rel1"
@@ -154,6 +163,9 @@ runs:
         POLICY: ${{ inputs.policy }}
         PATH_MAP: ${{ inputs.path-map }}
         BASELINE: ${{ inputs.baseline }}
+        REPOS: ${{ inputs.repo }}
+        REPO_REFS: ${{ inputs.repo-ref }}
+        SUPPLIER_SBOMS: ${{ inputs.supplier-sbom }}
         OUTPUT: ${{ inputs.output }}
         BUILD_ID: ${{ inputs.build-id }}
         UPLOAD_EVIDENCE: ${{ inputs.upload-evidence }}
@@ -172,6 +184,15 @@ runs:
         while IFS= read -r line; do
           [ -n "$line" ] && args+=(--path-map "$line")
         done <<< "$PATH_MAP"
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--repo "$line")
+        done <<< "$REPOS"
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--repo-ref "$line")
+        done <<< "$REPO_REFS"
+        while IFS= read -r line; do
+          [ -n "$line" ] && args+=(--supplier-sbom "$line")
+        done <<< "$SUPPLIER_SBOMS"
         set +e
         "$RUNNER_TEMP/flashwarden-bin/flashwarden" "${args[@]}" > "$RUNNER_TEMP/flashwarden-check.log"
         code=$?

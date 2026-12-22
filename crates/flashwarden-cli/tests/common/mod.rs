@@ -49,6 +49,9 @@ pub struct T {
     /// Cache folder (XDG_CACHE_HOME): clones made for --repo go there.
     pub cache: PathBuf,
     compare: std::cell::Cell<bool>,
+    /// STM32CUBE_REPOSITORY: an empty place unless a test makes one, so that
+    /// no test reads the STM32Cube packages of whoever runs it.
+    cube: std::cell::RefCell<PathBuf>,
 }
 
 impl T {
@@ -60,13 +63,19 @@ impl T {
         let xdg = base.join("config");
         std::fs::create_dir_all(&xdg).unwrap();
         let cache = base.join("cache");
-        T { _dir: dir, tmp, xdg, cache, compare: std::cell::Cell::new(true) }
+        let cube = std::cell::RefCell::new(base.join("no-stm32cube"));
+        T { _dir: dir, tmp, xdg, cache, compare: std::cell::Cell::new(true), cube }
     }
 
     /// This test's output differs from the reference release's on purpose
     /// (named in the CHANGELOG): do not compare with it.
     pub fn changed_since_reference(&self) {
         self.compare.set(false);
+    }
+
+    /// The STM32Cube repository folder (STM32CUBE_REPOSITORY) for later runs.
+    pub fn use_cube_repository(&self, dir: &Path) {
+        *self.cube.borrow_mut() = dir.to_path_buf();
     }
 
     /// ~/.config/flashwarden for this test (not made).
@@ -80,7 +89,12 @@ impl T {
 
     fn command(&self, program: &str, args: &[String]) -> Command {
         let mut c = Command::new(program);
-        c.args(args).env("XDG_CONFIG_HOME", &self.xdg).env("XDG_CACHE_HOME", &self.cache).env("SOURCE_DATE_EPOCH", EPOCH).env_remove("GITHUB_ACTIONS");
+        c.args(args)
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("STM32CUBE_REPOSITORY", &*self.cube.borrow())
+            .env("SOURCE_DATE_EPOCH", EPOCH)
+            .env_remove("GITHUB_ACTIONS");
         c
     }
 

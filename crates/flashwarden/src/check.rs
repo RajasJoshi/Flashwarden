@@ -385,6 +385,16 @@ pub struct CheckOptions {
     pub build_dir: Option<PathBuf>,
     pub map: Option<PathBuf>,
     pub elf: Option<PathBuf>,
+    /// NAME=URL or NAME=DIR, for the SBOM scan: compare the copied library
+    /// NAME with that git repository's history (0.5.2; as `scan --repo`).
+    pub repo: Vec<String>,
+    /// NAME=REF: the branch, tag or commit of NAME's repository (default HEAD).
+    pub repo_ref: Vec<String>,
+    /// Supplier SBOMs (CycloneDX JSON) for the SBOM scan (0.5.2; as `scan --supplier-sbom`).
+    pub supplier_sbom: Vec<PathBuf>,
+    /// Read no supplier SBOM, not even one flashwarden.yaml names or the
+    /// STM32Cube package folder holds.
+    pub no_supplier_sboms: bool,
 }
 
 impl Default for CheckOptions {
@@ -413,6 +423,10 @@ impl Default for CheckOptions {
             build_dir: None,
             map: None,
             elf: None,
+            repo: Vec::new(),
+            repo_ref: Vec::new(),
+            supplier_sbom: Vec::new(),
+            no_supplier_sboms: false,
         }
     }
 }
@@ -516,7 +530,12 @@ pub fn check(options: &CheckOptions) -> Result<CheckResult> {
     }
 
     // 3. SBOM.
-    let in_scope = sbom(&mut result, &policy, prepared.scan.clone(), &output.join("sbom"), &pairs, options.build_id.as_deref(), options.variant.as_deref());
+    let mut scan_options = prepared.scan.clone();
+    scan_options.repo = options.repo.clone();
+    scan_options.repo_ref = options.repo_ref.clone();
+    scan_options.supplier_sbom = options.supplier_sbom.clone();
+    scan_options.no_supplier_sboms = options.no_supplier_sboms;
+    let in_scope = sbom(&mut result, &policy, scan_options, &output.join("sbom"), &pairs, options.build_id.as_deref(), options.variant.as_deref());
     quality::restore_files(&mut originals);
 
     // 4. SPDX check.

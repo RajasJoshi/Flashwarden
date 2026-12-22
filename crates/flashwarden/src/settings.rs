@@ -12,8 +12,22 @@ use crate::libraries::{self, Defaults, Library};
 use crate::yaml::{self, Yaml};
 use crate::{util, Error, Result};
 
-pub const SETTINGS_KEYS: [&str; 12] =
-    ["components", "contact", "copyright_holders", "images", "license", "opaque", "overrides", "product", "supplier", "variant", "vendored", "version"];
+pub const SETTINGS_KEYS: [&str; 14] = [
+    "components",
+    "contact",
+    "copyright_holders",
+    "images",
+    "license",
+    "opaque",
+    "out_of_scope",
+    "overrides",
+    "product",
+    "supplier",
+    "supplier_sboms",
+    "variant",
+    "vendored",
+    "version",
+];
 pub const OPAQUE_KEYS: [&str; 11] = ["cpe", "file", "license", "name", "purl", "sha256", "shipped", "source", "supplier", "support_end", "version"];
 pub const VENDORED_KEYS: [&str; 9] = ["copied_on", "cpe", "license", "name", "path", "purl", "source", "supplier", "version"];
 
@@ -111,6 +125,15 @@ pub struct OwnComponent {
     pub supplier: Option<Option<String>>,
 }
 
+/// An 'out_of_scope' entry: a folder whose compiled files are not part of
+/// the product (tests, tools), left out of the SBOM unless they are in the image.
+#[derive(Clone, Debug)]
+pub struct OutOfScope {
+    /// As written, relative to the settings file.
+    pub path: String,
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Override {
     pub component: Option<String>,
@@ -141,6 +164,49 @@ pub struct Config {
     /// cli, settings or defaults.
     pub license_from: Option<String>,
     pub libraries: Vec<Library>,
+    /// Supplier SBOMs to read, with where each was named (0.5.2).
+    pub supplier_sboms: Vec<(PathBuf, String)>,
+    /// Read none, not even the one in the STM32Cube package folder.
+    pub no_supplier_sboms: bool,
+    /// Folders left out of the SBOM (0.5.2).
+    pub out_of_scope: Vec<OutOfScope>,
+}
+
+fn check_out_of_scope(data: &Yaml) -> Result<Vec<OutOfScope>> {
+    let list = match data.value("out_of_scope").filter(|v| v.truthy()) {
+        None => return Ok(Vec::new()),
+        Some(Yaml::List(l)) => l.clone(),
+        Some(Yaml::Str(s)) => vec![Yaml::Str(s.clone())],
+        Some(_) => return Err(Error::msg("'out_of_scope' must be a list of folders")),
+    };
+    let mut out: Vec<OutOfScope> = Vec::new();
+    for (index, entry) in list.iter().enumerate() {
+        let place = format!("out_of_scope entry {}", index + 1);
+        let (path, reason) = match entry {
+            Yaml::Str(s) => (s.trim().to_string(), None),
+            Yaml::Map(_) => {
+                let mut unknown: Vec<String> = entry.keys().into_iter().filter(|k| k != "path" && k != "reason").collect();
+                if !unknown.is_empty() {
+                    unknown.sort();
+                    return Err(Error::msg(format!("{place}: unknown keys: {} (allowed: path, reason)", unknown.join(", "))));
+                }
+                (text_field(&place, entry, "path", true)?.unwrap_or_default(), text_field(&place, entry, "reason", false)?)
+            }
+            _ => return Err(Error::msg(format!("{place}: give a folder, or a mapping with 'path' and 'reason'"))),
+        };
+        if path.is_empty() {
+            return Err(Error::msg(format!("{place}: the folder is empty")));
+        }
+        let clean = util::strip_chars(&path.replace('\\', "/"), "/").to_string();
+        if clean.is_empty() || clean == "." {
+            return Err(Error::msg(format!("{place}: '{path}' would leave out the whole project")));
+        }
+        if out.iter().any(|o| o.path == path) {
+            return Err(Error::msg(format!("{place}: '{path}' is listed twice")));
+        }
+        out.push(OutOfScope { path, reason });
+    }
+    Ok(out)
 }
 
 fn entries<'a>(data: &'a Yaml, section: &str, allowed: &[&str]) -> Result<Vec<&'a Yaml>> {
@@ -276,6 +342,12 @@ pub fn load_config(path: Option<&Path>) -> Result<Config> {
         }
         if let Some(holders) = data.value("copyright_holders") {
             config.copyright_holders = libraries::names_list(holders, "copyright_holders")?;
+        }
+        config.out_of_scope = check_out_of_scope(&data)?;
+        if let Some(value) = data.value("supplier_sboms").filter(|v| v.truthy()) {
+            let files = libraries::names_list(value, "supplier_sboms").map_err(|_| Error::msg("'supplier_sboms' must be a list of SBOM files"))?;
+            let folder = util::resolve(path).parent().unwrap_or(Path::new("/")).to_path_buf();
+            config.supplier_sboms = files.iter().map(|f| (util::resolve(&folder.join(f)), file_name.clone())).collect();
         }
         Ok(config)
     };

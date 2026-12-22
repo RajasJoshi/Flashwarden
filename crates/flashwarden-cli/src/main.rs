@@ -123,6 +123,12 @@ struct ScanArgs {
     /// Branch, tag or commit of NAME's --repo to read (default: HEAD)
     #[arg(long, value_name = "NAME=REF")]
     repo_ref: Vec<String>,
+    /// A supplier's SBOM (CycloneDX JSON, such as ST's sbom_cdx.json from an STM32Cube package), used for the versions and identifiers of its components (repeatable)
+    #[arg(long, value_name = "FILE")]
+    supplier_sbom: Vec<PathBuf>,
+    /// Read no supplier SBOM, not even one flashwarden.yaml names or the STM32Cube package folder holds
+    #[arg(long)]
+    no_supplier_sboms: bool,
     #[arg(short, long, default_value = "flashwarden-out")]
     output: PathBuf,
 }
@@ -144,7 +150,7 @@ struct FingerprintArgs {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("where").required(true).args(["folder", "evidence"])))]
+#[command(group(ArgGroup::new("where").required(true).multiple(true).args(["folder", "evidence", "archive"])))]
 struct LibraryArgs {
     /// The library's name, e.g. c_lib
     name: String,
@@ -152,7 +158,7 @@ struct LibraryArgs {
     #[arg(long, value_name = "DIR")]
     folder: Option<PathBuf>,
     /// evidence.json from a scan: the files of the component of that name (or --component) are recorded
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", conflicts_with = "folder")]
     evidence: Option<PathBuf>,
     /// Component name in evidence.json, if not NAME
     #[arg(long)]
@@ -186,6 +192,9 @@ struct LibraryArgs {
     /// With --repo: the branch, tag or commit to read (default: HEAD)
     #[arg(long = "ref", value_name = "REF", requires = "repo")]
     git_ref: Option<String>,
+    /// A prebuilt library or object file of a binary-only library (e.g. libvendor.a): its name and SHA-256 are recorded, so scans recognise it when the linker uses it (repeatable)
+    #[arg(long, value_name = "FILE")]
+    archive: Vec<PathBuf>,
     /// File to write (default: ~/.config/flashwarden/libraries/NAME.yaml)
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -266,6 +275,18 @@ struct CheckArgs {
     /// Do not show the build output
     #[arg(short, long)]
     quiet: bool,
+    /// For the SBOM: compare the copied library NAME with this git repository's history (as scan --repo); repeatable
+    #[arg(long, value_name = "NAME=URL|DIR")]
+    repo: Vec<String>,
+    /// Branch, tag or commit of NAME's --repo to read (default: HEAD)
+    #[arg(long, value_name = "NAME=REF")]
+    repo_ref: Vec<String>,
+    /// For the SBOM: a supplier's SBOM (CycloneDX JSON, as scan --supplier-sbom); repeatable
+    #[arg(long, value_name = "FILE")]
+    supplier_sbom: Vec<PathBuf>,
+    /// For the SBOM: read no supplier SBOM
+    #[arg(long)]
+    no_supplier_sboms: bool,
     #[arg(short, long, default_value = "flashwarden-check")]
     output: PathBuf,
 }
@@ -313,6 +334,8 @@ fn scan(a: ScanArgs) -> ExitCode {
         no_fingerprints: a.no_fingerprints,
         repo: a.repo,
         repo_ref: a.repo_ref,
+        supplier_sbom: a.supplier_sbom,
+        no_supplier_sboms: a.no_supplier_sboms,
         output: Some(a.output),
     };
     match commands::run_scan(&options, false) {
@@ -339,6 +362,7 @@ fn library(a: LibraryArgs) -> ExitCode {
         output: a.output,
         repo: a.repo,
         repo_ref: a.git_ref,
+        archive: a.archive,
     };
     let mut notes = Vec::new();
     let result = commands::record_library(&options, &mut notes);
@@ -435,6 +459,10 @@ fn run_check(a: CheckArgs) -> ExitCode {
         build_dir: a.build_dir,
         map: a.map,
         elf: a.elf,
+        repo: a.repo,
+        repo_ref: a.repo_ref,
+        supplier_sbom: a.supplier_sbom,
+        no_supplier_sboms: a.no_supplier_sboms,
     };
     match check::check(&options) {
         Err(e) => error(e),

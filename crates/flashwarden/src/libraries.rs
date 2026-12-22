@@ -18,8 +18,23 @@ use crate::yaml::{self, Out, Yaml};
 use crate::{util, Error, Result};
 
 pub const DEFAULT_KEYS: [&str; 5] = ["contact", "copyright_holders", "libraries", "license", "supplier"];
-pub const LIBRARY_KEYS: [&str; 14] =
-    ["commit", "copied_on", "cpe", "files", "folder_sha256", "folders", "license", "modified", "name", "purl", "repo", "source", "supplier", "version"];
+pub const LIBRARY_KEYS: [&str; 15] = [
+    "archives",
+    "commit",
+    "copied_on",
+    "cpe",
+    "files",
+    "folder_sha256",
+    "folders",
+    "license",
+    "modified",
+    "name",
+    "purl",
+    "repo",
+    "source",
+    "supplier",
+    "version",
+];
 pub const CODE_SUFFIXES: [&str; 11] = [".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".s", ".asm", ".inc"];
 static SHA256: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 static COMMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9A-Fa-f]{7,64}$").unwrap());
@@ -168,6 +183,9 @@ pub struct Library {
     pub files: IndexMap<String, Vec<String>>,
     /// Digests of whole recorded folders, one per copy (0.5.1): see [`folder_digest`].
     pub folder_sha256: Vec<String>,
+    /// Prebuilt library or object file name -> SHA-256s (0.5.2): a vendor's
+    /// binary-only library, recognised when the linker uses a file with one of them.
+    pub archives: IndexMap<String, Vec<String>>,
 }
 
 impl Library {
@@ -225,7 +243,32 @@ pub fn check_library(entry: &Yaml, where_: &str, declared_in: &Path) -> Result<L
     if let Some(l) = &license {
         check_license(l, &format!("{place}: license must be an SPDX licence expression"))?;
     }
-    let folders_value = entry.get("folders").cloned().unwrap_or_else(|| Yaml::List(vec![Yaml::Str(name.clone())]));
+    let mut archives: IndexMap<String, Vec<String>> = IndexMap::new();
+    if let Some(value) = entry.value("archives").filter(|v| v.truthy()) {
+        if !value.is_map() {
+            return Err(Error::msg(format!("{place}: 'archives' must map library file names (libvendor.a) to SHA-256 hashes")));
+        }
+        for (file, values) in value.entries() {
+            let list = match values {
+                Yaml::Str(s) => vec![Yaml::Str(s.clone())],
+                Yaml::List(l) => l.clone(),
+                _ => vec![Yaml::Null],
+            };
+            let ok = matches!(values, Yaml::Str(_) | Yaml::List(_)) && list.iter().all(|v| matches!(v, Yaml::Str(s) if SHA256.is_match(&s.to_lowercase())));
+            if !ok {
+                return Err(Error::msg(format!("{place}: archives: {file}: give SHA-256 hashes (64 hexadecimal digits, in quotes)")));
+            }
+            let file = file.trim().to_string();
+            if file.is_empty() || file.contains('/') || file.contains('\\') {
+                return Err(Error::msg(format!("{place}: archives: '{file}' must be a file name, with no folder")));
+            }
+            let set: BTreeSet<String> = list.iter().map(|v| v.py_str().to_lowercase()).collect();
+            archives.insert(file, set.into_iter().collect());
+        }
+    }
+    // A binary-only library is not found by a folder name unless it names one.
+    let default_folders = if archives.is_empty() || entry.value("files").is_some_and(|f| f.truthy()) { vec![Yaml::Str(name.clone())] } else { Vec::new() };
+    let folders_value = entry.get("folders").cloned().unwrap_or(Yaml::List(default_folders));
     let folders_list = match &folders_value {
         Yaml::Str(s) => vec![Yaml::Str(s.clone())],
         Yaml::List(l) => l.clone(),
@@ -276,6 +319,7 @@ pub fn check_library(entry: &Yaml, where_: &str, declared_in: &Path) -> Result<L
         modified,
         files: hashes,
         folder_sha256,
+        archives,
     })
 }
 
@@ -594,6 +638,8 @@ pub struct Entry {
     pub modified: Vec<String>,
     pub files: IndexMap<String, Vec<String>>,
     pub folder_sha256: Vec<String>,
+    /// Prebuilt library file name -> SHA-256s (0.5.2).
+    pub archives: IndexMap<String, Vec<String>>,
 }
 
 /// Write one library file; files map to one hash, or a list when copies differ.
@@ -631,6 +677,15 @@ pub fn write_library(path: &Path, entry: &Entry) -> Result<()> {
             .map(|(rel, values)| (rel.clone(), if values.len() == 1 { Out::Str(values[0].clone()) } else { Out::List(values.clone()) }))
             .collect();
         items.push(("files".into(), Out::Map(map)));
+    }
+    let mut archives: Vec<(&String, &Vec<String>)> = entry.archives.iter().collect();
+    archives.sort_by(|a, b| a.0.cmp(b.0));
+    if !archives.is_empty() {
+        let map = archives
+            .into_iter()
+            .map(|(file, values)| (file.clone(), if values.len() == 1 { Out::Str(values[0].clone()) } else { Out::List(values.clone()) }))
+            .collect();
+        items.push(("archives".into(), Out::Map(map)));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;

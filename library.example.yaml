@@ -23,3 +23,8 @@ files:                      # path inside the library: SHA-256, or a list for se
   ctr_lib/ramp/ramp.h:
     - "1111111111111111111111111111111111111111111111111111111111111111"
     - "2222222222222222222222222222222222222222222222222222222222222222"
+# A binary-only library (a vendor's .a or object file with no source): write it with
+# 'flashwarden library NAME --archive FILE'. Scans name the linked file with this
+# SHA-256 from here. Such an entry has no 'files' and needs no 'folders'.
+# archives:
+#   libvendor_dsp.a: "4444444444444444444444444444444444444444444444444444444444444444"
