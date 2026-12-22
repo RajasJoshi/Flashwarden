@@ -20,7 +20,7 @@ env:
   # The release every test scan and check is compared with, output file by output
   # file (tests whose output changed on purpose since then opt out). Up to 0.5.0
   # this was the Python release v0.4.0, to check the Rust port.
-  REFERENCE: v0.5.0
+  REFERENCE: v0.5.1
 
 jobs:
   lint:

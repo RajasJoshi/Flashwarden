@@ -2,6 +2,59 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.5.2 (2026-12-22)
+
+Supplier SBOMs, binary-only components and folders out of scope, and `check`
+takes `--repo` like `scan`.
+
+- Supplier SBOMs: Flashwarden reads a supplier's own SBOM in CycloneDX JSON,
+  such as the `sbom_cdx.json` ST puts at the root of each STM32Cube firmware
+  package (ST publishes no SPDX SBOM). It is found with the new
+  `--supplier-sbom FILE` (repeatable, on `scan` and `check`), `supplier_sboms`
+  in `flashwarden.yaml`, or on its own in the package folder the `.ioc` names in
+  your STM32Cube repository (`$STM32CUBE_REPOSITORY`, else
+  `~/STM32Cube/Repository`); `--no-supplier-sboms` turns all of them off. An
+  SBOM for another package than the `.ioc` names is not used. The STM32 HAL/LL
+  driver and CMSIS Device take its version when their files state none (new
+  evidence level `supplier`, `version_from: supplier-sbom`), with the PURL of
+  ST's repository for the driver. A version the files state always wins, and an
+  SBOM that disagrees with one sets no version at all, with a warning (ST's
+  SBOM in STM32CubeF3 1.12.0 lists HAL 1.5.8 and CMSIS Device 2.3.8, while the
+  package ships 1.5.9 and 2.3.9). FreeRTOS, FatFs, lwIP, Mbed TLS, ThreadX and
+  MCUboot are compared with it and take its PURL and CPE when the versions
+  agree and they have none; a component with no licence takes its licence.
+- STM32Cube package folder: when it is on your machine, the version macros in
+  its own copy of the HAL/LL driver or CMSIS Device are read and used when
+  every file of your copy that the package has is identical to the package's
+  (`version_from: package-files`, evidence `package`), with or without an SBOM.
+- Binary-only components: prebuilt libraries and object files the linker
+  used, and `opaque` binaries, are listed in `summary.md` under "Binary-only
+  components" (file, SHA-256, version, where declared), marked
+  `binary_only` with `sha256` and `declared_by` in `scan.json`, and noted in
+  the SBOM: a vulnerability check can match only their declared version and
+  identifiers. New `flashwarden library NAME --archive FILE` records a vendor's
+  `.a` or object file by name and SHA-256 (library-file key `archives`); scans
+  name the linked file with that SHA-256 from your list. An `opaque` entry with
+  only `sha256` now describes the linked file with that SHA-256.
+- Folders out of scope: `out_of_scope` in `flashwarden.yaml` lists folders
+  (tests, tools) whose compiled files not in the image are left out of the
+  SBOM, `evidence.json` and (with the default first-party scope) `check`'s
+  code checks; files of them in the image
+  stay, with a warning. `summary.md` has a "Left out of scope" table,
+  `scan.json` an `out_of_scope` list, and the SBOM a note per folder.
+- `flashwarden check` takes `--repo NAME=URL|DIR`, `--repo-ref NAME=REF`,
+  `--supplier-sbom FILE` and `--no-supplier-sboms` for its SBOM scan, and the
+  GitHub Action the inputs `repo`, `repo-ref` and `supplier-sbom`.
+- `scan.json`: `supplier_sboms`, `out_of_scope` and the component keys
+  `binary_only`, `sha256`, `declared_by` and `supplier_sbom` appear only when
+  there is something to say. Scans with none of these features write the same
+  files as 0.5.1, except that prebuilt libraries and objects are now marked as
+  binary-only.
+- API: `ScanOptions` has `supplier_sbom` and `no_supplier_sboms`,
+  `CheckOptions` has `repo`, `repo_ref`, `supplier_sbom` and
+  `no_supplier_sboms`, `LibraryOptions` has `archive`; new module `supplier`.
+- CI compares the output of every test scan and check with the 0.5.1 release.
+
 ## 0.5.1 (2026-12-21)
 
 Library handling: copied libraries are compared with what was recorded and,

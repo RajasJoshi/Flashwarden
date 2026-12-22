@@ -164,6 +164,7 @@ fn sha256_git_commit_goes_into_the_sbom_in_full() {
         ..Default::default()
     };
     std::env::set_var("XDG_CONFIG_HOME", &t.xdg);
+    std::env::set_var("STM32CUBE_REPOSITORY", t.p("no-stm32cube"));
     let result = flashwarden::api::check(&options).unwrap();
     assert_eq!(result["exit_code"], 0);
     let sbom = read(t.p("out/sbom/firmware.spdx.json"));
@@ -183,6 +184,7 @@ fn api_scan_returns_scan_json() {
     args.extend(QUICK);
     check(&t, "cubeide", &demo, &t.p("built"), &args);
     std::env::set_var("XDG_CONFIG_HOME", &t.xdg);
+    std::env::set_var("STM32CUBE_REPOSITORY", t.p("no-stm32cube"));
     let request = serde_json::json!({"cubeide": demo, "output": t.p("scan"), "config": "Release"}).to_string();
     let result: Value = serde_json::from_str(&flashwarden::api::scan_json(&request)).unwrap();
     assert!(result["code"] == 0 || result["code"] == 2, "{result}");
@@ -236,6 +238,7 @@ fn scan_make(t: &T, root: &Path, out: &Path, extra: &[&str]) -> (i32, String) {
 #[test]
 fn make_scan_from_made_up_build_files() {
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = made_up_make_project(&t.p("fw"), true);
     let out = t.p("out");
     assert_eq!(scan_make(&t, &root, &out, &["--no-defaults"]).0, 0);
@@ -270,6 +273,7 @@ fn missing_map_is_incomplete_and_named() {
 #[test]
 fn the_map_naming_the_build_objects_is_chosen() {
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = made_up_make_project(&t.p("fw"), true);
     write(root.join("other/old.map"), "Linker script and memory map\n\n.text 0x0 0x10\n .text.x 0x0 0x10 /elsewhere/x.o\n");
     let out = t.p("out");
@@ -300,6 +304,7 @@ fn make_and_cmake_errors() {
 #[test]
 fn compile_commands_from_another_place() {
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = made_up_make_project(&t.p("fw"), true);
     let moved = t.p("elsewhere/cc.json");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
@@ -508,6 +513,7 @@ fn library_command_writes_where_settings_are_read() {
 #[test]
 fn validate_command() {
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = made_up_make_project(&t.p("fw"), true);
     let out = t.p("out");
     assert_eq!(scan_make(&t, &root, &out, &["--no-defaults"]).0, 0);
@@ -528,4 +534,42 @@ fn version_and_usage() {
     assert_eq!(out.trim(), flashwarden::VERSION);
     let none: [&str; 0] = [];
     assert_eq!(t.code(&none), 2);
+}
+
+// --- 0.5.2: check passes --repo and --supplier-sbom on to its SBOM scan
+
+#[test]
+fn check_takes_repo_and_supplier_sbom_for_its_sbom() {
+    needs!("arm-none-eabi-gcc", "make", "git");
+    let t = T::new();
+    t.changed_since_reference(); // 0.5.2: --repo and --supplier-sbom for check
+    let demo = cubeide_demo(&t);
+    // ringbuf's upstream: a repository holding the same two files
+    let upstream = t.p("ringbuf-upstream");
+    for name in ["ringbuf.c", "ringbuf.h"] {
+        write(upstream.join(name), &read(demo.join("third_party/ringbuf").join(name)));
+    }
+    git(&upstream, &["init", "-q"]);
+    git(&upstream, &["add", "."]);
+    git(&upstream, &["commit", "-q", "-m", "ringbuf"]);
+    git(&upstream, &["tag", "v1.2.0"]);
+    let sbom = write(
+        t.p("st.json"),
+        &serde_json::json!({"bomFormat": "CycloneDX", "specVersion": "1.5",
+            "metadata": {"component": {"name": "STM32CubeF3", "version": "1.12.0"}, "supplier": {"name": "STMicroelectronics NV"}},
+            "components": [{"name": "STM32F3xx_HAL_Driver", "version": "1.5.9"}]})
+        .to_string(),
+    );
+    let mut args = vec!["--repo".to_string(), format!("ringbuf={}", upstream.display()), "--supplier-sbom".into(), sbom.display().to_string()];
+    args.extend(QUICK.iter().map(|a| a.to_string()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, report) = check(&t, "cubeide", &demo, &t.p("out"), &args);
+    assert_eq!(code, 0, "{report}");
+    let scan = json(t.p("out/sbom/scan.json"));
+    // two files are too few for a confident match, but they were compared
+    let sbom_text = read(t.p("out/sbom/firmware.spdx.json"));
+    assert!(sbom_text.contains("compared with upstream history: 2 of 2"), "{sbom_text}");
+    assert!(!scan["warnings"].as_array().unwrap().iter().any(|w| s(w).starts_with("--repo ringbuf")));
+    assert_eq!(scan["supplier_sboms"][0]["package"], "STM32CubeF3 1.12.0");
+    assert_eq!(scan["supplier_sboms"][0]["from"], "--supplier-sbom");
 }

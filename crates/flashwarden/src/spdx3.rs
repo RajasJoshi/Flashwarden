@@ -156,6 +156,7 @@ fn license_source(from: &str) -> String {
         "flashwarden.yaml" => "flashwarden.yaml (declared)",
         "library list" => "your library list (declared)",
         "upstream LICENSE file" => "the licence file of the upstream repository at the commit the copy matches (inferred)",
+        "supplier SBOM" => "the supplier's own SBOM (declared by the supplier)",
         "defaults.yaml" => "your defaults.yaml, for all your code (declared)",
         "--license" => "the --license option (declared)",
         "known package" => "the known licence of this package, not read from its files",
@@ -314,6 +315,15 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
         } else if comp.version_from.as_deref() == Some("inferred") {
             writer.note(&package, "CVE check: automatic, against an inferred version; confirm the version first");
         }
+        if comp.binary_only() {
+            writer.note(
+                &package,
+                &format!(
+                    "binary only ({}): its source is not part of the build, so a vulnerability check can match only its declared version and identifiers, not what of it is linked; whether a known vulnerability affects this firmware needs the vendor's advisory",
+                    comp.declared_by()
+                ),
+            );
+        }
         if let Some(upstream) = &comp.upstream {
             let up = writer.add(
                 "software_Package",
@@ -425,6 +435,35 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
                 "build ID: {id} (from {}); ELF SHA-256: {}",
                 inventory.build_id_from.as_deref().unwrap_or("None"),
                 inventory.firmware_sha256.as_deref().unwrap_or("no ELF found")
+            ),
+        );
+    }
+    for used in &inventory.supplier_sboms {
+        let what = match (&used.problem, used.used_for.is_empty()) {
+            (Some(p), _) => p.clone(),
+            (None, true) => "matched no component".into(),
+            (None, false) => format!("used for {}", used.used_for.join(", ")),
+        };
+        writer.note(
+            &firmware,
+            &format!(
+                "supplier SBOM read: {} ({}{}, SHA-256 {}): {what}",
+                used.package,
+                used.file_name,
+                used.supplier.as_ref().map(|s| format!(", by {s}")).unwrap_or_default(),
+                used.sha256
+            ),
+        );
+    }
+    for row in &inventory.out_of_scope {
+        writer.note(
+            &firmware,
+            &format!(
+                "out of scope (flashwarden.yaml): {}{}: {} compiled file(s) not in the image left out; {} in the image kept",
+                row.folder,
+                row.reason.as_ref().map(|r| format!(" ({r})")).unwrap_or_default(),
+                row.left_out,
+                row.kept
             ),
         );
     }

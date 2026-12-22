@@ -54,6 +54,7 @@ fn settings_names_overrides_and_shared_form() {
 fn missing_evidence_never_looks_complete() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let project = project(&t);
     std::fs::remove_file(project.join("Release/Core/Src/main.d")).unwrap();
     std::fs::remove_file(project.join("Release/demo.map")).unwrap();
@@ -216,6 +217,7 @@ fn strict_fails_on_missing_evidence() {
 fn opaque_component_flashed_separately() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let project = project(&t);
     let blob = write(project.join("blobs/ble.bin"), "radio stack");
     let digest = sha256(&blob);
@@ -253,6 +255,7 @@ fn opaque_component_flashed_separately() {
 fn opaque_hash_mismatch_is_missing_evidence() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let project = project(&t);
     write(project.join("blobs/ble.bin"), "radio stack");
     write(
@@ -270,6 +273,7 @@ fn opaque_hash_mismatch_is_missing_evidence() {
 fn opaque_declaration_describes_a_prebuilt_library_the_linker_used() {
     needs!("arm-none-eabi-gcc", "arm-none-eabi-ar");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = make_project(
         &t.p("demo"),
         "#include \"task.h\"\nint helper(void);\nint vend(void);\nint main(void) { return helper() + vend(); }\nvoid _start(void) { main(); }\n",
@@ -467,6 +471,7 @@ fn project_named_application() {
 fn every_component_of_an_f3_style_project_is_found() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     let out = t.p("out");
     scan(&t, &root, &out, &["--include-files"]);
@@ -524,6 +529,7 @@ fn every_component_of_an_f3_style_project_is_found() {
 fn copyright_holders_in_settings_are_yours() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "Rajas Motors");
     write(root.join("flashwarden.yaml"), "supplier: Rajas Motors\ncopyright_holders: [R. Joshi]\n");
     let out = t.p("out");
@@ -633,6 +639,7 @@ fn fingerprints_command() {
 fn f3_project_with_templates_footers_origins_and_inferred_versions() {
     needs!("arm-none-eabi-gcc", "git");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     // FreeRTOS's configuration template with your settings, included by main.c.
     write(root.join("Core/Inc/FreeRTOSConfig.h"), FREERTOS_CONFIG);
@@ -710,6 +717,7 @@ fn f3_project_with_templates_footers_origins_and_inferred_versions() {
 fn defaults_file_sets_supplier_contact_and_licence_for_every_project() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let defaults = write(
         t.config().join("defaults.yaml"),
         "supplier: Example Drives\ncontact: security@example.org\nlicense: LicenseRef-Proprietary\ncopyright_holders: [Example Drives GmbH]\n",
@@ -737,6 +745,7 @@ fn defaults_file_sets_supplier_contact_and_licence_for_every_project() {
 fn project_settings_and_options_beat_the_defaults() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     write(t.config().join("defaults.yaml"), "supplier: Example Drives\ncontact: security@example.org\nlicense: MIT\n");
     let root = f3_project(&t.p("Application"), "");
     let settings = write(root.join("flashwarden.yaml"), "supplier: Other Corp\nlicense: LicenseRef-Proprietary\n");
@@ -767,7 +776,7 @@ fn missing_defaults_file_given_on_the_command_line_is_an_error() {
 fn library_list_names_copied_libraries_in_any_project() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
-    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     write(
         t.config().join("libraries/c_lib.yaml"),
@@ -791,7 +800,7 @@ fn library_list_names_copied_libraries_in_any_project() {
 fn library_list_recognises_a_recorded_copy_under_another_name() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
-    t.changed_since_reference(); // 0.5.1: the library table; its file has folder_sha256, which 0.5.0 rejects
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     let folder = root.join("third_party/c_lib").display().to_string();
     assert_eq!(
@@ -813,7 +822,7 @@ fn library_list_recognises_a_recorded_copy_under_another_name() {
 fn the_projects_own_vendored_entry_beats_the_library_list() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
-    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     write(t.config().join("libraries/c_lib.yaml"), "name: c_lib\nversion: '9.9'\n");
     write(root.join("flashwarden.yaml"), "vendored:\n  - path: third_party/c_lib\n    name: c_lib\n    version: '1.0'\n");
@@ -829,7 +838,7 @@ fn the_projects_own_vendored_entry_beats_the_library_list() {
 fn team_library_list_from_the_command_line_and_defaults() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
-    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let team = write(t.p("team/libraries.yaml"), "libraries:\n  - name: ctr\n    folders: [ctr_lib]\n    version: '3.0'\n");
     let root = f3_project(&t.p("Application"), "");
     let out = t.p("out");
@@ -846,6 +855,7 @@ fn team_library_list_from_the_command_line_and_defaults() {
 fn cmsis_rtos2_wrapper_takes_the_package_version_from_the_ioc() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     let out = t.p("out");
     scan(&t, &root, &out, &["--include-files"]);
@@ -869,6 +879,7 @@ fn cmsis_rtos2_wrapper_takes_the_package_version_from_the_ioc() {
 fn old_project_settings_file_is_still_read() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let root = f3_project(&t.p("Application"), "");
     let old = write(root.join("mcusbom.yaml"), "supplier: Old Corp\n");
     let out = t.p("out");
@@ -895,7 +906,7 @@ fn old_project_settings_file_is_still_read() {
 fn old_config_folder_is_read_until_the_new_one_exists() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
-    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
+    t.changed_since_reference(); // 0.5.2: binary-only components are marked (summary.md, scan.json, the SBOM)
     let old = t.xdg.join("mcusbom");
     write(old.join("defaults.yaml"), "supplier: Example Drives\n");
     write(old.join("libraries/c_lib.yaml"), "name: c_lib\nversion: '9.9'\n");
@@ -1129,4 +1140,240 @@ fn library_list_records_the_upstream_commit_and_files_changed_from_it() {
     );
     assert!(s(&packages(&out)["c_lib"]["software_sourceInfo"]).contains("upstream commit 9462ad85e7aba28ae27c4fae45520dbaa59b50ae"));
     assert_valid_spdx(&out);
+}
+
+// --- 0.5.2: supplier SBOMs, binary-only components, folders out of scope
+
+/// A CycloneDX SBOM laid out like ST's sbom_cdx.json for STM32CubeF3.
+fn st_sbom(package_version: &str, hal: &str, cmsis: &str) -> String {
+    serde_json::json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+        "metadata": {"authors": [{"name": "STMicroelectronics NV"}],
+                     "component": {"type": "application", "name": "STM32CubeF3", "version": package_version},
+                     "supplier": {"name": "STMicroelectronics NV"}},
+        "components": [
+            {"type": "library", "name": "STM32F3xx_HAL_Driver", "version": hal, "licenses": [{"license": {"id": "BSD-3-Clause"}}], "author": "STMicroelectronics"},
+            {"type": "library", "name": "STM32F3xx CMSIS", "version": cmsis, "licenses": [{"license": {"id": "Apache-2.0"}}], "author": "STMicroelectronics"},
+            {"type": "library", "name": "FreeRTOS Real Time Kernel", "version": "10.3.1", "licenses": [{"license": {"id": "MIT"}}]},
+            {"type": "library", "name": "FreeRTOS Real Time Kernel", "version": "10.3.1",
+             "cpe": "cpe:2.3:a:amazon:freertos:10.3.1:*:*:*:*:*:*:*", "licenses": [{"license": {"id": "MIT"}}]},
+            {"type": "library", "name": "STM32_USB_Device_Library", "version": "2.11.6", "licenses": [{"license": {"name": "Ultimate Liberty license (SLA0044)"}}]}
+        ]
+    })
+    .to_string()
+}
+
+fn component<'a>(scan: &'a Value, name: &str) -> &'a Value {
+    scan["components"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap_or_else(|| panic!("no component {name}"))
+}
+
+const HAL: &str = "STM32F3xx HAL/LL Driver";
+const CMSIS: &str = "CMSIS Device STM32F3xx";
+
+#[test]
+fn st_sbom_in_the_stm32cube_package_folder_names_the_driver_versions() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    let root = ll_project(&t.p("demo"), Some("STM32Cube FW_F3 V1.12.0"), true);
+    let repository = t.p("STM32Cube/Repository");
+    write(repository.join("STM32Cube_FW_F3_V1.12.0/sbom_cdx.json"), &st_sbom("1.12.0", "1.5.9", "2.3.9"));
+    let out = t.p("out");
+    // without the package folder: as before
+    scan(&t, &root, &out, &[]);
+    assert_eq!(component(&scan_json(&out), HAL)["version"], "1.12.0");
+    assert!(scan_json(&out).get("supplier_sboms").is_none());
+    t.changed_since_reference(); // 0.5.2: the supplier SBOM is read
+    t.use_cube_repository(&repository);
+    scan(&t, &root, &out, &[]);
+    let record = scan_json(&out);
+    let hal = component(&record, HAL);
+    assert_eq!((s(&hal["version"]), s(&hal["version_from"]), s(&hal["evidence"])), ("1.5.9", "supplier-sbom", "supplier"));
+    assert_eq!(hal["supplier_sbom"]["name"], "STM32F3xx_HAL_Driver");
+    let package = &packages(&out)[HAL];
+    assert_eq!(package["software_packageUrl"], "pkg:github/STMicroelectronics/stm32f3xx-hal-driver@v1.5.9");
+    let hal_notes = notes(&out, HAL).join(" ");
+    assert!(hal_notes.contains("ST's SBOM for STM32CubeF3 1.12.0 lists STM32F3xx_HAL_Driver 1.5.9"), "{hal_notes}");
+    assert!(!hal_notes.contains("firmware package named in the .ioc ("), "{hal_notes}");
+    // the files' own version and the SBOM agree
+    let cmsis = component(&record, CMSIS);
+    assert_eq!((s(&cmsis["version"]), s(&cmsis["version_from"])), ("2.3.9", "files"));
+    assert!(notes(&out, CMSIS).join(" ").contains("its files state the same version as the supplier SBOM"));
+    let used = &record["supplier_sboms"][0];
+    assert_eq!((s(&used["package"]), s(&used["from"])), ("STM32CubeF3 1.12.0", "the STM32Cube package folder"));
+    assert!(used["problem"].is_null());
+    let for_names: Vec<&str> = used["used_for"].as_array().unwrap().iter().map(s).collect();
+    assert!(for_names.contains(&HAL) && for_names.contains(&CMSIS) && for_names.contains(&"FreeRTOS-Kernel"), "{for_names:?}");
+    let text = summary(&out);
+    assert!(text.contains("- Supplier SBOM: STM32CubeF3 1.12.0 by STMicroelectronics NV ("), "{text}");
+    assert!(text.contains(&format!("| {HAL} | 1.5.9 | third-party | supplier |")), "{text}");
+    assert!(read(out.join("firmware.spdx.json")).contains("supplier SBOM read: STM32CubeF3 1.12.0 (sbom_cdx.json, by STMicroelectronics NV, SHA-256 "));
+    assert_valid_spdx(&out);
+    // --no-supplier-sboms: as before
+    scan(&t, &root, &out, &["--no-supplier-sboms"]);
+    assert_eq!(component(&scan_json(&out), HAL)["version"], "1.12.0");
+}
+
+#[test]
+fn a_supplier_sbom_that_disagrees_with_the_files_sets_no_version() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.5.2: --supplier-sbom
+    let root = ll_project(&t.p("demo"), Some("STM32Cube FW_F3 V1.12.0"), true);
+    // like ST's real SBOM for STM32CubeF3 1.12.0: older driver versions than the package ships
+    let sbom = write(t.p("st/sbom_cdx.json"), &st_sbom("1.12.0", "1.5.8", "2.3.8"));
+    let out = t.p("out");
+    scan(&t, &root, &out, &["--supplier-sbom", &sbom.display().to_string()]);
+    let record = scan_json(&out);
+    let hal = component(&record, HAL);
+    assert_eq!((s(&hal["version"]), s(&hal["version_from"])), ("1.12.0", "ioc"));
+    let problem = s(&record["supplier_sboms"][0]["problem"]);
+    assert!(problem.contains("STM32F3xx CMSIS 2.3.8 (the files say 2.3.9)") && problem.contains("out of date"), "{problem}");
+    assert_eq!(record["supplier_sboms"][0]["from"], "--supplier-sbom");
+    assert!(summary(&out).contains("it may be out of date"));
+    assert!(notes(&out, CMSIS).join(" ").contains("the supplier SBOM says 2.3.8, its files say 2.3.9; the files' version is kept"));
+
+    // an SBOM of another package version is not used
+    let other = write(t.p("st/old.json"), &st_sbom("1.11.0", "1.5.8", "2.3.9"));
+    scan(&t, &root, &out, &["--supplier-sbom", &other.display().to_string()]);
+    let record = scan_json(&out);
+    assert!(s(&record["supplier_sboms"][0]["problem"]).contains("it describes STM32CubeF3 1.11.0, but the .ioc names STM32CubeF3 1.12.0"));
+    assert_eq!(component(&record, HAL)["version"], "1.12.0");
+
+    // SPDX is not read as a supplier SBOM, and a missing file is an error
+    let spdx = write(t.p("st/sbom.spdx.json"), "{\"spdxVersion\": \"SPDX-2.3\"}");
+    let (code, _, err) =
+        t.run(&["scan", "--cubeide", &root.display().to_string(), "-o", &out.display().to_string(), "--supplier-sbom", &spdx.display().to_string()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("an SPDX document; Flashwarden reads supplier SBOMs in CycloneDX JSON"), "{err}");
+    let (code, _, err) = t.run(&["scan", "--cubeide", &root.display().to_string(), "-o", &out.display().to_string(), "--supplier-sbom", "nowhere.json"]);
+    assert!(code == 1 && err.contains("supplier SBOM not found"), "{err}");
+}
+
+#[test]
+fn the_stm32cube_packages_own_driver_files_beat_a_stale_sbom() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.5.2: the STM32Cube package folder is read
+    let root = ll_project(&t.p("demo"), Some("STM32Cube FW_F3 V1.12.0"), true);
+    let package = t.p("cube/STM32Cube_FW_F3_V1.12.0");
+    write(package.join("sbom_cdx.json"), &st_sbom("1.12.0", "1.5.8", "2.3.9"));
+    let hal = package.join("Drivers/STM32F3xx_HAL_Driver");
+    write(
+        hal.join("Src/stm32f3xx_hal.c"),
+        "#define __STM32F3xx_HAL_VERSION_MAIN   (0x01U)\n#define __STM32F3xx_HAL_VERSION_SUB1   (0x05U)\n#define __STM32F3xx_HAL_VERSION_SUB2   (0x09U)\n",
+    );
+    for rel in ["Inc/stm32f3xx_ll_gpio.h", "Src/stm32f3xx_ll_gpio.c"] {
+        write(hal.join(rel), &read(root.join("Drivers/STM32F3xx_HAL_Driver").join(rel)));
+    }
+    t.use_cube_repository(&t.p("cube"));
+    let out = t.p("out");
+    scan(&t, &root, &out, &[]);
+    let record = scan_json(&out);
+    let row = component(&record, HAL);
+    assert_eq!((s(&row["version"]), s(&row["version_from"]), s(&row["evidence"])), ("1.5.9", "package-files", "package"));
+    let warnings: Vec<&str> = record["warnings"].as_array().unwrap().iter().map(s).collect();
+    assert!(warnings.iter().any(|w| w.contains("SBOM says 1.5.8, but the package's own copy of the driver says 1.5.9")), "{warnings:?}");
+    assert!(notes(&out, HAL).join(" ").contains("2 of 2 of your copies of its files are identical to the package's"));
+    // your copy differs from the package's: neither is used
+    write(hal.join("Src/stm32f3xx_ll_gpio.c"), "/* changed */\n");
+    scan(&t, &root, &out, &[]);
+    let row = component(&scan_json(&out), HAL).clone();
+    assert_eq!(row["version"], "1.12.0");
+    assert!(notes(&out, HAL).join(" ").contains("1 of 2 of your copies of its files differ from the package's"));
+}
+
+#[test]
+fn folders_out_of_scope_are_left_out_unless_in_the_image() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.5.2: out_of_scope
+    let root = make_project(&t.p("demo"), MAIN_C);
+    write(root.join("Tests/test_main.c"), "int test_only(void) { return 3; }\n");
+    write(root.join("Tests/test_util.h"), "int test_util(void);\n");
+    write(root.join("Tests/test_util.c"), "#include \"test_util.h\"\nint test_util(void) { return 4; }\n");
+    compile_project(&root, &["Core/Src/main.c", "Middlewares/FreeRTOS/Source/tasks.c", "Tests/test_main.c", "Tests/test_util.c"], &[]);
+    write(root.join("flashwarden.yaml"), "out_of_scope:\n  - path: Tests/\n    reason: unit tests, not in the image\n  - Tools\n  - Middlewares/FreeRTOS\n");
+    let out = t.p("out");
+    assert_eq!(scan(&t, &root, &out, &[]), 0);
+    let rows = evidence(&out);
+    assert!(!rows.keys().any(|k| k.contains("test_")), "{:?}", rows.keys());
+    assert!(rows.contains_key("tasks.c")); // in the image: kept
+    let record = scan_json(&out);
+    let scope = record["out_of_scope"].as_array().unwrap();
+    assert_eq!((s(&scope[0]["folder"]), scope[0]["left_out"].as_u64(), scope[0]["kept"].as_u64()), ("Tests/", Some(3), Some(0)));
+    assert_eq!(scope[2]["kept"].as_u64(), Some(2));
+    let warnings: Vec<&str> = record["warnings"].as_array().unwrap().iter().map(s).collect();
+    assert!(warnings.contains(&"out_of_scope Tools: no compiled file is in it"), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("out_of_scope Middlewares/FreeRTOS: 2 of its compiled file(s) are in the image")), "{warnings:?}");
+    let text = summary(&out);
+    assert!(text.contains("## Left out of scope") && text.contains("| Tests/ | unit tests, not in the image | 3 | 0 |"), "{text}");
+    assert!(read(out.join("firmware.spdx.json")).contains("out of scope (flashwarden.yaml): Tests/ (unit tests, not in the image): 3 compiled file(s)"));
+    assert_valid_spdx(&out);
+    // bad entries are errors
+    write(root.join("flashwarden.yaml"), "out_of_scope:\n  - path: Tests/\n    why: x\n");
+    let (code, _, err) = t.run(&["scan", "--cubeide", &root.display().to_string(), "-o", &out.display().to_string()]);
+    assert!(code == 1 && err.contains("unknown keys: why (allowed: path, reason)"), "{err}");
+}
+
+#[test]
+fn a_binary_only_library_recorded_in_the_library_list() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.5.2: library --archive and binary-only components
+    let root = f3_project(&t.p("Application"), "");
+    let blob = root.join("Lib/blob.o");
+    let (code, stdout, err) = t.run(&[
+        "library",
+        "vendor-blob",
+        "--archive",
+        &blob.display().to_string(),
+        "--version",
+        "2.0.1",
+        "--supplier",
+        "Vendor Inc",
+        "--license",
+        "LicenseRef-Vendor",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(stdout.contains("vendor-blob: recorded 1 file(s), 1 new hash(es)"), "{stdout}");
+    let file = read(t.config().join("libraries/vendor-blob.yaml"));
+    assert!(file.contains("archives:") && file.contains(&format!("blob.o: {}", sha256(&blob))) && !file.contains("folders"), "{file}");
+    let out = t.p("out");
+    scan(&t, &root, &out, &[]);
+    let record = scan_json(&out);
+    let row = component(&record, "vendor-blob");
+    assert_eq!((s(&row["version"]), s(&row["category"]), s(&row["evidence"])), ("2.0.1", "prebuilt", "declared"));
+    assert_eq!((row["binary_only"].as_bool(), s(&row["declared_by"]), s(&row["sha256"])), (Some(true), "library list", sha256(&blob).as_str()));
+    let text = summary(&out);
+    assert!(text.contains("## Binary-only components"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("| vendor-blob | blob.o | ") && l.contains("| 2.0.1 | library list | ")), "{text}");
+    let sbom = read(out.join("firmware.spdx.json"));
+    assert!(sbom.contains("binary only (library list): its source is not part of the build"));
+    assert_eq!(declared(&out, "vendor-blob"), "LicenseRef-Vendor");
+    assert_valid_spdx(&out);
+    // another build of it, by the same name, is warned about and not named
+    write(root.join("Lib/blob.c"), "int blob(void) { return 13; }\n");
+    sh(&root.join("Lib"), "arm-none-eabi-gcc", &["-ffunction-sections", "-c", "blob.c", "-o", "blob.o"]);
+    compile_project(&root, F3_SOURCES, &[&root.parent().unwrap().join("tc/arm-none-eabi/lib/crti.o").display().to_string(), &blob.display().to_string()]);
+    scan(&t, &root, &out, &[]);
+    let record = scan_json(&out);
+    assert!(record["components"].as_array().unwrap().iter().all(|c| c["name"] != "vendor-blob"));
+    let warnings: Vec<&str> = record["warnings"].as_array().unwrap().iter().map(s).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("blob.o: named like the archive your library list records for vendor-blob")), "{warnings:?}");
+}
+
+#[test]
+fn an_opaque_entry_finds_its_linked_binary_by_sha256() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.5.2: matched by SHA-256; binary-only components are marked
+    let root = f3_project(&t.p("Application"), "");
+    let sha = sha256(&root.join("Lib/blob.o"));
+    write(root.join("flashwarden.yaml"), &format!("opaque:\n  - name: Vendor blob\n    version: \"3.1\"\n    sha256: \"{sha}\"\n    shipped: in-image\n"));
+    let out = t.p("out");
+    scan(&t, &root, &out, &[]);
+    let record = scan_json(&out);
+    let row = component(&record, "Vendor blob");
+    assert_eq!((s(&row["category"]), s(&row["version"]), s(&row["declared_by"])), ("prebuilt", "3.1", "flashwarden.yaml"));
+    assert!(record["components"].as_array().unwrap().iter().all(|c| c["name"] != "blob.o"));
 }

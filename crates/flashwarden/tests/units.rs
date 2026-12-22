@@ -221,6 +221,7 @@ fn lib(t: &Path, files: &[(&str, char)], name: &str) -> libraries::Library {
         modified: Vec::new(),
         files: files.iter().map(|(k, c)| (k.to_string(), vec![h(*c)])).collect(),
         folder_sha256: Vec::new(),
+        archives: IndexMap::new(),
     }
 }
 
@@ -722,4 +723,69 @@ fn load_compile_commands_leaves_out_what_compiles_nothing() {
     assert_eq!(names, ["a.c", "c.c"]);
     assert_eq!(commands[1].arguments[0], "gcc");
     assert_eq!(commands[1].output.as_deref(), Some("o/c.o"));
+}
+
+// --- 0.5.2: binary-only libraries, folders out of scope, supplier SBOMs
+
+#[test]
+fn library_files_take_archives_for_binary_only_libraries() {
+    let (_d, t) = tmp();
+    let text = format!("name: vendor-dsp\nversion: '4.1'\narchives:\n  libvendor_dsp.a: '{}'\n", h('A'));
+    let found = libraries::load(&[write(t.join("vendor-dsp.yaml"), &text)]).unwrap();
+    assert_eq!(found[0].archives["libvendor_dsp.a"], [h('a')]);
+    assert!(found[0].folders.is_empty(), "a binary-only library is not found by a folder name");
+    for (text, error) in [
+        (format!("name: x\narchives:\n  lib/x.a: '{}'\n", h('a')), "must be a file name"),
+        ("name: x\narchives:\n  x.a: '12'\n".to_string(), "archives: x.a: give SHA-256"),
+        ("name: x\narchives: [x.a]\n".to_string(), "'archives' must map"),
+    ] {
+        let message = error_of(libraries::load(&[write(t.join("bad.yaml"), &text)]));
+        assert!(message.contains(error), "{error}: {message}");
+    }
+    let entry = libraries::Entry { name: "vendor-dsp".into(), archives: IndexMap::from([("libvendor_dsp.a".to_string(), vec![h('b')])]), ..Default::default() };
+    let path = t.join("out/vendor-dsp.yaml");
+    libraries::write_library(&path, &entry).unwrap();
+    let back = libraries::load(&[path]).unwrap();
+    assert_eq!((back[0].archives.clone(), back[0].folders.clone()), (entry.archives, Vec::<String>::new()));
+}
+
+#[test]
+fn settings_take_out_of_scope_and_supplier_sboms() {
+    let (_d, t) = tmp();
+    let path = write(t.join("flashwarden.yaml"), "out_of_scope:\n  - Tests\n  - path: Tools/\n    reason: host tools\nsupplier_sboms: [st/sbom_cdx.json]\n");
+    let config = settings::load_config(Some(&path)).unwrap();
+    assert_eq!(
+        config.out_of_scope.iter().map(|o| (o.path.as_str(), o.reason.as_deref())).collect::<Vec<_>>(),
+        [("Tests", None), ("Tools/", Some("host tools"))]
+    );
+    assert_eq!(config.supplier_sboms[0].0, t.canonicalize().unwrap().join("st/sbom_cdx.json"));
+    for (text, error) in [
+        ("out_of_scope: [.]\n", "would leave out the whole project"),
+        ("out_of_scope: [Tests, Tests]\n", "listed twice"),
+        ("out_of_scope: {path: x}\n", "must be a list of folders"),
+        ("supplier_sboms: {a: b}\n", "'supplier_sboms' must be a list"),
+    ] {
+        let message = error_of(settings::load_config(Some(&write(t.join("bad.yaml"), text))));
+        assert!(message.contains(error), "{error}: {message}");
+    }
+}
+
+#[test]
+fn supplier_sboms_are_read_from_cyclonedx() {
+    let (_d, t) = tmp();
+    let file = write(
+        t.join("sbom_cdx.json"),
+        r#"{"bomFormat": "CycloneDX", "specVersion": "1.5",
+            "metadata": {"component": {"name": "STM32CubeH5", "version": "v1.7.0"}},
+            "components": [
+              {"name": "mbed TLS", "version": "3.6.6", "licenses": [{"license": {"id": "Apache-2.0"}}],
+               "components": [{"name": "mbed TLS_STM32", "version": "3.6.6 / ST modified 20260511"}]},
+              {"name": "mbed TLS", "version": "3.6.6", "purl": "pkg:github/mbed-tls/mbedtls@v3.6.6"}]}"#,
+    );
+    let sbom = flashwarden::supplier::read(&file, "test").unwrap();
+    assert_eq!(sbom.label(), "STM32CubeH5 1.7.0");
+    assert_eq!(sbom.components.len(), 2); // nested entries are read; duplicates merged
+    assert_eq!(sbom.components[0].purl.as_deref(), Some("pkg:github/mbed-tls/mbedtls@v3.6.6"));
+    assert_eq!(sbom.components[0].license.as_deref(), Some("Apache-2.0"));
+    assert_eq!(sbom.sha256.len(), 64);
 }

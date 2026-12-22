@@ -41,6 +41,16 @@ components:
 #     supplier: Vendor Inc
 #     file: Lib/libvendor_dsp.a  # a library the linker used: this entry describes it
 #     shipped: in-image
+#   - name: Vendor crypto (prebuilt)
+#     version: "2.0"
+#     sha256: "8f2c…"        # no file: describes the linked library or object with this SHA-256
+#     shipped: in-image
+# out_of_scope:            # folders whose compiled files are not part of the product
+#   - path: Tests/
+#     reason: unit tests, not in the image
+#   - Tools/               # files of these that are in the image still stay in the SBOM
+# supplier_sboms:          # suppliers' own SBOMs (CycloneDX JSON), relative to this file
+#   - third_party/st/sbom_cdx.json   # e.g. from the STM32Cube package the .ioc names
 # images:                  # other files you ship, relative to this file
 #   - Release/sensor-fw-signed.bin
 # overrides:

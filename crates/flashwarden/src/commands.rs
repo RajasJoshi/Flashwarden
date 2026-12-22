@@ -49,6 +49,11 @@ pub struct ScanOptions {
     pub repo: Vec<String>,
     /// NAME=REF: the branch, tag or commit of NAME's repository to read (default HEAD).
     pub repo_ref: Vec<String>,
+    /// Supplier SBOMs (CycloneDX JSON, such as ST's sbom_cdx.json), used beside
+    /// any that flashwarden.yaml names or the STM32Cube package folder holds (0.5.2).
+    pub supplier_sbom: Vec<PathBuf>,
+    /// Read no supplier SBOM at all (0.5.2).
+    pub no_supplier_sboms: bool,
     /// Default: flashwarden-out
     pub output: Option<PathBuf>,
 }
@@ -265,7 +270,10 @@ fn run_one(
         settings::check_license(l, "--license must be an SPDX licence expression")?;
     }
     let project = settings::load_config(settings_path.as_deref())?;
-    let config = settings::merge_settings(project, settings_path.as_deref(), defaults, defaults_path, &cli, library_list.to_vec());
+    let mut config = settings::merge_settings(project, settings_path.as_deref(), defaults, defaults_path, &cli, library_list.to_vec());
+    let named: Vec<(PathBuf, String)> = args.supplier_sbom.iter().map(|p| (util::resolve(p), "--supplier-sbom".to_string())).collect();
+    config.supplier_sboms = named.into_iter().chain(config.supplier_sboms).collect();
+    config.no_supplier_sboms = args.no_supplier_sboms;
     let mut inventory = scan::scan(build, &config, prints)?;
     inventory.warnings.extend(settings_notes);
     inventory.warnings.extend(notes.iter().cloned());
@@ -295,6 +303,9 @@ fn run_one(
     if !quiet {
         println!("{summary_text}");
         println!("Wrote {} (share) and {} (keep: lists your files)", target.display(), output.join("evidence.json").display());
+        for hint in &inventory.hints {
+            eprintln!("flashwarden: note: {hint}");
+        }
     }
     if !problems.is_empty() {
         eprintln!("flashwarden: strict check failed for {}:", output.display());
@@ -352,6 +363,17 @@ pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
             _ => head.push(format!("- {label}: not set")),
         }
     }
+    for used in &inventory.supplier_sboms {
+        let by = used.supplier.as_ref().map(|s| format!(" by {s}")).unwrap_or_default();
+        let what = match (&used.problem, used.used_for.is_empty()) {
+            (Some(p), _) if p.starts_with("not used") => p.clone(),
+            (Some(p), true) => format!("matched no component; {p}"),
+            (Some(p), false) => format!("compared with {}; {p}", used.used_for.join(", ")),
+            (None, true) => "matched no component".into(),
+            (None, false) => format!("used for {}", used.used_for.join(", ")),
+        };
+        head.push(format!("- Supplier SBOM: {}{by} ({}, from {}): {what}", used.package, used.file, used.from));
+    }
     let mut parts = vec![format!("# SBOM summary: {}", inventory.product), String::new()];
     parts.extend(head);
     parts.push(String::new());
@@ -377,6 +399,49 @@ pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
             String::new(),
         ]);
         parts.extend(modified.iter().map(|(c, m)| format!("- {}: {}", c.name, m.describe())));
+    }
+    let binaries: Vec<_> = inventory.components.iter().filter(|c| c.binary_only()).collect();
+    if !binaries.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Binary-only components".into(),
+            String::new(),
+            "Their source is not part of the build, so a vulnerability check can match only the version and identifiers declared for them, not what of them is linked; whether a known vulnerability affects the firmware needs the vendor's advisory. Declare each under 'opaque' in flashwarden.yaml, or record it with 'flashwarden library NAME --archive FILE':".into(),
+            String::new(),
+            "| Component | File | SHA-256 | Version | Declared in | Bytes linked |".into(),
+            "| --- | --- | --- | --- | --- | --- |".into(),
+        ]);
+        for c in binaries {
+            parts.push(format!(
+                "| {} | {} | {} | {} | {} | {} |",
+                c.name,
+                c.archive.as_deref().unwrap_or(if c.shipped.as_deref() == Some("separately") { "shipped separately" } else { "" }),
+                c.sha256.as_deref().map(|s| s[..s.len().min(16)].to_string() + "…").unwrap_or_else(|| "unknown".into()),
+                c.version.as_deref().unwrap_or("unknown"),
+                c.declared_by(),
+                or_empty(c.linked_bytes)
+            ));
+        }
+    }
+    if !inventory.out_of_scope.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Left out of scope".into(),
+            String::new(),
+            "flashwarden.yaml marks these folders out of scope. Their compiled files that are not in the image are left out of the SBOM; any that are in the image stay in it:".into(),
+            String::new(),
+            "| Folder | Reason | Files left out | Files kept (in the image) |".into(),
+            "| --- | --- | --- | --- |".into(),
+        ]);
+        for row in &inventory.out_of_scope {
+            parts.push(format!(
+                "| {} | {} | {} | {} |",
+                row.folder,
+                row.reason.as_deref().unwrap_or(""),
+                row.left_out,
+                if row.unknown { format!("{} (no linker map: not known)", row.kept) } else { row.kept.to_string() }
+            ));
+        }
     }
     if !inventory.libraries.is_empty() {
         parts.extend([
@@ -489,6 +554,15 @@ pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Val
             if let Some(m) = &c.modified {
                 row["modified"] = json!({"against": m.against, "files": m.files, "compared": m.compared});
             }
+            // Keys added in 0.5.2, present only when they say something.
+            if c.binary_only() {
+                row["binary_only"] = json!(true);
+                row["sha256"] = json!(c.sha256);
+                row["declared_by"] = json!(c.declared_by());
+            }
+            if let Some(m) = &c.supplier_sbom {
+                row["supplier_sbom"] = json!({"sbom": m.sbom, "name": m.name, "version": m.version});
+            }
             row
         })
         .collect();
@@ -519,6 +593,27 @@ pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Val
     if !libraries.is_empty() {
         record["libraries"] = Value::Array(libraries);
     }
+    if !inventory.supplier_sboms.is_empty() {
+        record["supplier_sboms"] = Value::Array(
+            inventory
+                .supplier_sboms
+                .iter()
+                .map(|u| {
+                    json!({"file": u.file, "sha256": u.sha256, "package": u.package, "supplier": u.supplier,
+                           "from": u.from, "used_for": u.used_for, "problem": u.problem})
+                })
+                .collect(),
+        );
+    }
+    if !inventory.out_of_scope.is_empty() {
+        record["out_of_scope"] = Value::Array(
+            inventory
+                .out_of_scope
+                .iter()
+                .map(|r| json!({"folder": r.folder, "reason": r.reason, "left_out": r.left_out, "kept": r.kept, "linked_known": !r.unknown}))
+                .collect(),
+        );
+    }
     record
 }
 
@@ -544,6 +639,9 @@ pub struct LibraryOptions {
     pub repo: Option<String>,
     /// Branch, tag or commit of `repo` to read (default HEAD).
     pub repo_ref: Option<String>,
+    /// Prebuilt library or object files of a binary-only library (0.5.2):
+    /// their names and SHA-256s are recorded under 'archives'.
+    pub archive: Vec<PathBuf>,
 }
 
 /// What `flashwarden library` recorded.
@@ -582,6 +680,11 @@ fn entry_yaml(entry: &libraries::Entry) -> Yaml {
     items.push((Yaml::Str("files".into()), Yaml::Map(files)));
     items.push((Yaml::Str("modified".into()), Yaml::List(entry.modified.iter().cloned().map(Yaml::Str).collect())));
     items.push((Yaml::Str("folder_sha256".into()), Yaml::List(entry.folder_sha256.iter().cloned().map(Yaml::Str).collect())));
+    let archives = entry.archives.iter().map(|(f, values)| (Yaml::Str(f.clone()), Yaml::List(values.iter().cloned().map(Yaml::Str).collect()))).collect();
+    items.push((Yaml::Str("archives".into()), Yaml::Map(archives)));
+    if entry.folders.is_empty() {
+        items.retain(|(k, _)| k.key_text() != "folders");
+    }
     Yaml::Map(items)
 }
 
@@ -634,10 +737,22 @@ pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<
             let folders = if args.folder_name.is_empty() { vec![args.name.clone()] } else { args.folder_name.clone() };
             (files, folders)
         }
-        (None, None) => return Err(Error::msg("give --folder or --evidence")),
+        (None, None) if !args.archive.is_empty() => (IndexMap::new(), Vec::new()),
+        (None, None) => return Err(Error::msg("give --folder, --evidence or --archive")),
     };
-    if files.is_empty() {
+    if files.is_empty() && args.archive.is_empty() {
         return Err(Error::msg("no source or header files found to record"));
+    }
+    let mut archives: IndexMap<String, String> = IndexMap::new();
+    for file in &args.archive {
+        if !file.is_file() {
+            return Err(Error::msg(format!("not a file: {}", file.display())));
+        }
+        let name = util::name(file);
+        if !matches!(util::suffix(file).to_lowercase().as_str(), ".a" | ".lib" | ".o" | ".obj") {
+            notes.push(format!("Note: {name} is not a .a, .lib, .o or .obj file; scans recognise only files the linker map lists"));
+        }
+        archives.insert(name, util::sha256_file(file).map_err(|e| Error::io(file, e))?);
     }
     let stem = regex::Regex::new(r"[^A-Za-z0-9._-]+").expect("pattern").replace_all(&args.name, "-").trim_matches(['.', '-']).to_string();
     let stem = if stem.is_empty() { "library".to_string() } else { stem };
@@ -675,6 +790,7 @@ pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<
             modified: lib.modified.clone(),
             files: IndexMap::new(),
             folder_sha256: if args.replace { Vec::new() } else { lib.folder_sha256.clone() },
+            archives: if args.replace { IndexMap::new() } else { lib.archives.clone() },
         };
         old_folders = lib.folders.clone();
         if !args.replace {
@@ -713,6 +829,14 @@ pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<
         values.sort();
     }
     entry.files = merged;
+    for (name, sha) in &archives {
+        let list = entry.archives.entry(name.clone()).or_default();
+        if !list.contains(sha) {
+            list.push(sha.clone());
+            list.sort();
+            added += 1;
+        }
+    }
     if args.folder.is_some() {
         // the whole folder, so that a scan can tell when it changes
         let digest = libraries::folder_digest(&files);
@@ -776,7 +900,7 @@ pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<
     // Check it the way a scan will read it, before writing.
     libraries::check_library(&entry_yaml(&entry), "library", &output)?;
     libraries::write_library(&output, &entry)?;
-    Ok(LibraryResult { entry, output, files: files.len(), added, upstream: lines, origin })
+    Ok(LibraryResult { entry, output, files: files.len() + archives.len(), added, upstream: lines, origin })
 }
 
 /// The options of `flashwarden fingerprints`.
