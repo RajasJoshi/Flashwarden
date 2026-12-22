@@ -767,6 +767,7 @@ fn missing_defaults_file_given_on_the_command_line_is_an_error() {
 fn library_list_names_copied_libraries_in_any_project() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
     let root = f3_project(&t.p("Application"), "");
     write(
         t.config().join("libraries/c_lib.yaml"),
@@ -790,6 +791,7 @@ fn library_list_names_copied_libraries_in_any_project() {
 fn library_list_recognises_a_recorded_copy_under_another_name() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.1: the library table; its file has folder_sha256, which 0.5.0 rejects
     let root = f3_project(&t.p("Application"), "");
     let folder = root.join("third_party/c_lib").display().to_string();
     assert_eq!(
@@ -811,6 +813,7 @@ fn library_list_recognises_a_recorded_copy_under_another_name() {
 fn the_projects_own_vendored_entry_beats_the_library_list() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
     let root = f3_project(&t.p("Application"), "");
     write(t.config().join("libraries/c_lib.yaml"), "name: c_lib\nversion: '9.9'\n");
     write(root.join("flashwarden.yaml"), "vendored:\n  - path: third_party/c_lib\n    name: c_lib\n    version: '1.0'\n");
@@ -826,6 +829,7 @@ fn the_projects_own_vendored_entry_beats_the_library_list() {
 fn team_library_list_from_the_command_line_and_defaults() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
     let team = write(t.p("team/libraries.yaml"), "libraries:\n  - name: ctr\n    folders: [ctr_lib]\n    version: '3.0'\n");
     let root = f3_project(&t.p("Application"), "");
     let out = t.p("out");
@@ -891,6 +895,7 @@ fn old_project_settings_file_is_still_read() {
 fn old_config_folder_is_read_until_the_new_one_exists() {
     needs!("arm-none-eabi-gcc");
     let t = T::new();
+    t.changed_since_reference(); // 0.5.1: the library table and scan.json's libraries
     let old = t.xdg.join("mcusbom");
     write(old.join("defaults.yaml"), "supplier: Example Drives\n");
     write(old.join("libraries/c_lib.yaml"), "name: c_lib\nversion: '9.9'\n");
@@ -931,4 +936,197 @@ fn sbom_names_flashwarden_as_its_tool() {
     let build_type = format!("{}/build/", flashwarden::HOMEPAGE);
     assert!(elements.iter().any(|e| e["type"] == "build_Build" && s(&e["build_buildType"]).starts_with(&build_type)));
     assert!(elements.iter().any(|e| s(&e["spdxId"]).starts_with("https://spdx.org/spdxdocs/flashwarden-")));
+}
+
+// --- 0.5.1: modified copies, folders changed since recorded, matching against a repository
+
+#[test]
+fn recorded_folder_unchanged_then_modified() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference();
+    let root = f3_project(&t.p("Application"), "");
+    let folder = root.join("third_party/c_lib");
+    let folder_s = folder.display().to_string();
+    assert_eq!(t.code(&["library", "c_lib", "--folder", &folder_s, "--source", "https://git.example.org/c_lib", "--copied-on", "2021-03"]), 0);
+    let recorded = read(t.config().join("libraries/c_lib.yaml"));
+    assert!(recorded.contains("folder_sha256:"));
+    // As recorded: nothing to say.
+    let out = t.p("out");
+    scan(&t, &root, &out, &[]);
+    let text = summary(&out);
+    assert!(text.contains("folder name c_lib and 2 of 2 compiled file(s) match recorded hashes | yes | unchanged |"), "{text}");
+    assert!(!text.contains("## Modified copies"));
+    assert_eq!(scan_json(&out)["libraries"][0]["since_recorded"]["status"], "unchanged");
+    // Changed in this project: ramp.c edited, a new header added.
+    let ramp = folder.join("ctr_lib/ramp/ramp.c");
+    let old = read(&ramp);
+    write(&ramp, &format!("{old}/* local fix */\n"));
+    write(folder.join("ctr_lib/extra.h"), "#define EXTRA 1\n");
+    let out = t.p("out2");
+    scan(&t, &root, &out, &["--include-files"]);
+    let text = summary(&out);
+    assert!(text.contains("## Modified copies"), "{text}");
+    assert!(text.contains("- c_lib: 1 of 2 file(s) differ from the copy recorded in your library list: ctr_lib/ramp/ramp.c"), "{text}");
+    assert!(text.contains("| yes | 1 changed, 1 added, 0 missing |"), "{text}");
+    assert!(text.contains("c_lib: its folder third_party/c_lib changed since it was recorded in"));
+    assert!(text.contains("1 changed (ctr_lib/ramp/ramp.c), 1 added (ctr_lib/extra.h)"));
+    let record = scan_json(&out);
+    let c_lib = record["components"].as_array().unwrap().iter().find(|c| c["name"] == "c_lib").unwrap().clone();
+    assert_eq!(c_lib["modified"]["files"], json!(["ctr_lib/ramp/ramp.c"]));
+    assert_eq!(record["libraries"][0]["since_recorded"]["added"], json!(["ctr_lib/extra.h"]));
+    let rows = evidence(&out);
+    assert_eq!(rows["ctr_lib/ramp/ramp.c"]["modified"], json!(true));
+    assert!(rows["ctr_lib/ramp/ramp.h"].get("modified").is_none());
+    assert!(s(&packages(&out)["c_lib"]["software_sourceInfo"]).contains("modified copy: 1 of 2 file(s) differ from the copy recorded in your library list"));
+    assert!(notes(&out, "c_lib").iter().any(|n| n.starts_with("modified copy:")));
+    assert_valid_spdx(&out);
+    // Recording it again makes this copy a known one.
+    assert_eq!(t.code(&["library", "c_lib", "--folder", &folder_s]), 0);
+    let out = t.p("out3");
+    scan(&t, &root, &out, &[]);
+    let text = summary(&out);
+    assert!(text.contains("| yes | unchanged |") && !text.contains("## Modified copies"), "{text}");
+}
+
+#[test]
+fn library_recorded_from_evidence_reports_changed_files_only() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference();
+    let root = f3_project(&t.p("Application"), "");
+    let out = t.p("out");
+    scan(&t, &root, &out, &[]);
+    let evidence_s = out.join("evidence.json").display().to_string();
+    assert_eq!(t.code(&["library", "c_lib", "--evidence", &evidence_s, "--folder-name", "ctr_lib"]), 0);
+    // A file nobody compiles is no news without a recorded folder digest.
+    write(root.join("third_party/c_lib/ctr_lib/notes.h"), "#define NOTE 1\n");
+    let out = t.p("out2");
+    scan(&t, &root, &out, &[]);
+    let text = summary(&out);
+    assert!(text.contains("| no recorded file changed |"), "{text}");
+    assert!(!text.contains("changed since it was recorded"));
+}
+
+/// The upstream repository of upstream_repo(), with a licence file and an
+/// origin on GitHub, as a clone of it would have.
+fn upstream_with_origin(root: &std::path::Path) -> std::path::PathBuf {
+    write(root.join("LICENSE"), &BSD3.replace("/*", "").replace(" */", "").replace(" * ", ""));
+    let repo = upstream_repo(root);
+    sh(&repo, "git", &["remote", "add", "origin", "https://github.com/cwalter-at/freemodbus.git"]);
+    repo
+}
+
+#[test]
+fn library_command_matches_a_copy_with_a_repository() {
+    needs!("git");
+    let t = T::new();
+    let repo = upstream_with_origin(&t.p("upstream"));
+    let copy = t.p("copy/freemodbus");
+    for (name, text) in &upstream_steps()[0].0 {
+        write(copy.join(name), text);
+    }
+    let copy_s = copy.display().to_string();
+    let repo_s = repo.display().to_string();
+    let (code, stdout, stderr) = t.run(&["library", "freemodbus", "--folder", &copy_s, "--repo", &repo_s]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("matches commit"), "{stdout}");
+    assert!(stdout.contains("release v1.5"), "{stdout}");
+    let recorded = read(t.config().join("libraries/freemodbus.yaml"));
+    assert!(recorded.contains("version: '1.5'") || recorded.contains("version: \"1.5\"") || recorded.contains("version: 1.5"), "{recorded}");
+    assert!(recorded.contains("repo: https://github.com/cwalter-at/freemodbus.git"), "{recorded}");
+    assert!(recorded.contains("source: https://github.com/cwalter-at/freemodbus.git"), "{recorded}");
+    assert!(recorded.contains("license: BSD-3-Clause"), "{recorded}");
+    assert!(recorded.contains("purl: pkg:github/cwalter-at/freemodbus@v1.5"), "{recorded}");
+    let tagged = String::from_utf8(std::process::Command::new("git").args(["-C", &repo_s, "rev-parse", "v1.5^{commit}"]).output().unwrap().stdout).unwrap();
+    assert!(recorded.contains(&format!("commit: {}", tagged.trim())), "{recorded}");
+    // The file a scan reads back.
+    let libs = flashwarden::libraries::load(&[t.config().join("libraries")]).unwrap();
+    assert_eq!(libs[0].commit.as_deref(), Some(tagged.trim()));
+    assert_eq!(libs[0].folder_sha256.len(), 1);
+    // A URL is cloned into the cache, and fetched again on the next run.
+    let url = format!("file://{repo_s}");
+    let (code, stdout, stderr) = t.run(&["library", "freemodbus2", "--folder", &copy_s, "--repo", &url, "-o", &t.p("fm2.yaml").display().to_string()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("release v1.5"), "{stdout}");
+    let cached: Vec<_> = std::fs::read_dir(t.cache.join("flashwarden/repos")).unwrap().collect();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(t.code(&["library", "freemodbus2", "--folder", &copy_s, "--repo", &url, "-o", &t.p("fm2.yaml").display().to_string()]), 0);
+    // --repo needs the files themselves.
+    assert_ne!(t.code(&["library", "freemodbus", "--evidence", &t.p("nope.json").display().to_string(), "--repo", &repo_s]), 0);
+    // A copy that matches nothing records nothing from the repository.
+    let other = t.p("other/lib");
+    write(other.join("x.c"), "int x(void) { return 42; }\n");
+    let (code, stdout, _) = t.run(&["library", "other", "--folder", &other.display().to_string(), "--repo", &repo_s]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("nothing was recorded from the repository"), "{stdout}");
+    assert!(!read(t.config().join("libraries/other.yaml")).contains("commit:"));
+}
+
+#[test]
+fn scan_matches_a_copy_with_a_repository_named_on_the_command_line() {
+    needs!("arm-none-eabi-gcc", "git");
+    let t = T::new();
+    t.changed_since_reference();
+    let root = f3_project(&t.p("Application"), "");
+    for (name, text) in &upstream_steps()[0].0 {
+        write(root.join("third_party/freemodbus").join(name), text);
+    }
+    let mut sources: Vec<&str> = F3_SOURCES.iter().copied().filter(|s| !s.contains("port_generic")).collect();
+    sources.extend([
+        "third_party/freemodbus/modbus/rtu/mbrtu.c",
+        "third_party/freemodbus/modbus/rtu/mbcrc.c",
+        "third_party/freemodbus/port_generic/src/portserial.c",
+    ]);
+    let crti = t.p("tc/arm-none-eabi/lib/crti.o").display().to_string();
+    let blob = root.join("Lib/blob.o").display().to_string();
+    compile_project(&root, &sources, &[&crti, &blob]);
+    let build = root.join("Release");
+    for suffix in [".elf", ".map"] {
+        std::fs::rename(build.join(format!("demo{suffix}")), build.join(format!("Application{suffix}"))).unwrap();
+    }
+    let repo = upstream_with_origin(&t.p("upstream"));
+    let given = format!("FreeModbus={}", repo.display());
+    let out = t.p("out");
+    scan(&t, &root, &out, &["--no-fingerprints", "--repo", &given, "--repo", &format!("nosuch={}", repo.display())]);
+    let text = summary(&out);
+    let found = packages(&out);
+    assert_eq!(found["FreeModbus"]["software_packageVersion"], "1.5");
+    assert!(text.contains("| FreeModbus | 1.5 (inferred) | third-party | inferred |"), "{text}");
+    let tagged =
+        String::from_utf8(std::process::Command::new("git").args(["-C", &repo.display().to_string(), "rev-parse", "v1.5^{commit}"]).output().unwrap().stdout)
+            .unwrap();
+    let record = scan_json(&out);
+    let fm = record["components"].as_array().unwrap().iter().find(|c| c["name"] == "FreeModbus").unwrap().clone();
+    assert_eq!(fm["upstream_commit"], tagged.trim());
+    assert!(notes(&out, "FreeModbus").iter().any(|n| n.starts_with("upstream match: commit") && n.contains("github.com/cwalter-at/freemodbus")));
+    assert!(text.contains("--repo nosuch: no copied library of that name in this build"));
+    // --repo-ref reads another branch or tag; one for a name without --repo is an error.
+    let out2 = t.p("out2");
+    assert_eq!(scan(&t, &root, &out2, &["--no-fingerprints", "--repo", &given, "--repo-ref", "freemodbus=v1.5"]), 0);
+    assert_eq!(packages(&out2)["FreeModbus"]["software_packageVersion"], "1.5");
+    assert_eq!(scan(&t, &root, &t.p("out3"), &["--repo-ref", "freemodbus=v1.5"]), 1);
+    assert_valid_spdx(&out);
+}
+
+#[test]
+fn library_list_records_the_upstream_commit_and_files_changed_from_it() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference();
+    let root = f3_project(&t.p("Application"), "");
+    write(
+        t.config().join("libraries/c_lib.yaml"),
+        "name: c_lib\nrepo: https://github.com/acme/c_lib.git\ncommit: 9462ad85e7aba28ae27c4fae45520dbaa59b50ae\nmodified: [ctr_lib/ramp/ramp.c]\n",
+    );
+    let out = t.p("out");
+    scan(&t, &root, &out, &[]);
+    let text = summary(&out);
+    assert!(text.contains("- c_lib: copied from https://github.com/acme/c_lib.git at commit 9462ad85e7ab"), "{text}");
+    assert!(
+        text.contains("- c_lib: 1 of 2 file(s) differ from upstream https://github.com/acme/c_lib.git at commit 9462ad85e7ab (as your library list records): ctr_lib/ramp/ramp.c"),
+        "{text}"
+    );
+    assert!(s(&packages(&out)["c_lib"]["software_sourceInfo"]).contains("upstream commit 9462ad85e7aba28ae27c4fae45520dbaa59b50ae"));
+    assert_valid_spdx(&out);
 }

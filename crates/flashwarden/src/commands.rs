@@ -13,7 +13,7 @@ use crate::libraries::{self, Defaults, Library};
 use crate::scan::{self, Inventory};
 use crate::settings::{self, CliValues};
 use crate::yaml::Yaml;
-use crate::{compiledb, cubeide, fingerprints, spdx3, util, zephyr, Error, Result, VERSION};
+use crate::{compiledb, cubeide, fingerprints, spdx3, upstream, util, zephyr, Error, Result, VERSION};
 
 /// The options of `flashwarden scan`. Exactly one of cubeide, zephyr, make
 /// and cmake names the build.
@@ -44,6 +44,11 @@ pub struct ScanOptions {
     pub build_id: Option<String>,
     pub fingerprints: Vec<PathBuf>,
     pub no_fingerprints: bool,
+    /// NAME=URL or NAME=DIR: compare the copied library NAME with that git
+    /// repository's history (0.5.1).
+    pub repo: Vec<String>,
+    /// NAME=REF: the branch, tag or commit of NAME's repository to read (default HEAD).
+    pub repo_ref: Vec<String>,
     /// Default: flashwarden-out
     pub output: Option<PathBuf>,
 }
@@ -118,16 +123,48 @@ pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
             builds.push((zephyr::read_build(&dir, &path_map)?, out));
         }
     }
-    let prints = if args.no_fingerprints { IndexMap::new() } else { fingerprints::load(&args.fingerprints, true)? };
+    let mut prints = if args.no_fingerprints { IndexMap::new() } else { fingerprints::load(&args.fingerprints, true)? };
+    let mut repo_notes = Vec::new();
+    for (name, package) in repo_packages(&args.repo, &args.repo_ref, &mut repo_notes)? {
+        prints.insert(format!("{}{}", scan::REPO_KEY, name.to_lowercase()), package);
+    }
     let (defaults_path, defaults) = read_defaults(args)?;
     let library_paths = library_paths(args, defaults_path.as_deref(), &defaults);
     let library_list = libraries::load(&library_paths)?;
-    let notes = legacy_folder_notes(args, defaults_path.as_deref(), &library_paths);
+    let mut notes = legacy_folder_notes(args, defaults_path.as_deref(), &library_paths);
+    notes.extend(repo_notes);
     let mut records = Vec::new();
     for (build, out) in builds {
         records.push(run_one(args, &build, &out, &prints, defaults_path.as_deref(), &defaults, &library_list, &notes, quiet)?);
     }
     Ok(records)
+}
+
+/// Fingerprints made on demand from the repositories named with --repo
+/// NAME=URL|DIR, read at --repo-ref NAME=REF (default HEAD).
+fn repo_packages(repos: &[String], refs: &[String], notes: &mut Vec<String>) -> Result<Vec<(String, fingerprints::Package)>> {
+    let mut wanted: IndexMap<String, String> = IndexMap::new();
+    for (name, value) in path_pairs(refs, "--repo-ref needs NAME=REF")? {
+        wanted.insert(name.trim().to_lowercase(), value.trim().to_string());
+    }
+    let mut out: Vec<(String, fingerprints::Package)> = Vec::new();
+    for given in repos {
+        let (name, place) = given.split_once('=').ok_or_else(|| Error::msg("--repo needs NAME=URL or NAME=DIR"))?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::msg("--repo needs NAME=URL or NAME=DIR"));
+        }
+        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Err(Error::msg(format!("--repo {name} is given twice")));
+        }
+        let repo = upstream::open(place, notes)?;
+        let git_ref = wanted.get(&name.to_lowercase()).map(String::as_str).unwrap_or("HEAD");
+        out.push((name.to_string(), upstream::package(&repo, name, git_ref)?));
+    }
+    if let Some(name) = wanted.keys().find(|k| !out.iter().any(|(n, _)| n.to_lowercase() == **k)) {
+        return Err(Error::msg(format!("--repo-ref {name}: no --repo {name}=... is given")));
+    }
+    Ok(out)
 }
 
 /// Your defaults.yaml: --defaults, else the one in your config folder.
@@ -330,21 +367,33 @@ pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
         ]);
         parts.extend(by_hand.iter().map(|c| format!("- {}: {}", c.name, c.cve_hint())));
     }
+    let modified: Vec<_> = inventory.components.iter().filter_map(|c| c.modified.as_ref().map(|m| (c, m))).collect();
+    if !modified.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Modified copies".into(),
+            String::new(),
+            "These copied libraries have files that differ from the copy they were taken from. A fix list (CVE) for the original may not cover the changed files, and the changes are yours to check:".into(),
+            String::new(),
+        ]);
+        parts.extend(modified.iter().map(|(c, m)| format!("- {}: {}", c.name, m.describe())));
+    }
     if !inventory.libraries.is_empty() {
         parts.extend([
             String::new(),
             "## Libraries from your library list".into(),
             String::new(),
-            "| Library | Folder | Found by | Used |".into(),
-            "| --- | --- | --- | --- |".into(),
+            "| Library | Folder | Found by | Used | Since recorded |".into(),
+            "| --- | --- | --- | --- | --- |".into(),
         ]);
         for lib in &inventory.libraries {
             parts.push(format!(
-                "| {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} |",
                 lib.name,
                 lib.folder,
                 lib.how,
-                if lib.used { "yes" } else { "no: the project's flashwarden.yaml names it" }
+                if lib.used { "yes" } else { "no: the project's flashwarden.yaml names it" },
+                lib.drift.as_ref().map(|d| d.short()).unwrap_or_else(|| "no files recorded".into())
             ));
         }
     }
@@ -402,14 +451,19 @@ pub fn evidence(inventory: &Inventory) -> Value {
         let mut files: Vec<_> = c.files.values().collect();
         files.sort_by(|a, b| a.name.cmp(&b.name));
         for f in files {
-            rows.push(json!({
+            let mut row = json!({
                 "component": c.name, "version": c.version, "evidence": c.evidence_level(),
                 "version_from": c.version_from, "version_detail": c.version_detail,
                 "file": f.name, "sha256": f.sha256, "kind": f.kind, "class": f.classification,
                 "linked": f.linked, "license": f.license, "copyright": f.copyrights,
                 "license_from": c.license_from(), "cve_check": c.cve_check(),
                 "origin": c.origin(),
-            }));
+            });
+            // Only on the changed files of a modified copy (0.5.1).
+            if c.modified.as_ref().is_some_and(|m| m.files.contains(&f.name)) {
+                row["modified"] = json!(true);
+            }
+            rows.push(row);
         }
     }
     Value::Array(rows)
@@ -421,16 +475,37 @@ pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Val
         .components
         .iter()
         .map(|c| {
-            json!({
+            let mut row = json!({
                 "name": c.name, "version": c.version, "version_from": c.version_from,
                 "category": c.category, "evidence": c.evidence_level(), "files": c.files.len(),
                 "linked_bytes": c.linked_bytes, "license": c.shown_license(),
                 "license_from": c.license_from(), "cve_check": c.cve_check(), "commit": c.commit,
                 "origin": c.origin(),
+            });
+            // Keys added in 0.5.1, present only when they say something.
+            if let Some(commit) = &c.upstream_commit {
+                row["upstream_commit"] = json!(commit);
+            }
+            if let Some(m) = &c.modified {
+                row["modified"] = json!({"against": m.against, "files": m.files, "compared": m.compared});
+            }
+            row
+        })
+        .collect();
+    let libraries: Vec<Value> = inventory
+        .libraries
+        .iter()
+        .map(|l| {
+            json!({
+                "name": l.name, "folder": l.folder, "found_by": l.how, "used": l.used,
+                "since_recorded": l.drift.as_ref().map(|d| json!({
+                    "status": d.short(), "changed": d.changed, "added": d.added, "missing": d.missing,
+                    "folder_sha256": d.digest, "whole_folder": d.whole_folder,
+                })),
             })
         })
         .collect();
-    json!({
+    let mut record = json!({
         "format": "flashwarden-scan/1", "flashwarden": VERSION, "exit_code": code,
         "product": inventory.product, "variant": inventory.variant,
         "build_id": inventory.build_id, "build_id_from": inventory.build_id_from,
@@ -440,7 +515,11 @@ pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Val
         "components": components,
         "strict_problems": problems, "incomplete": inventory.incomplete,
         "warnings": inventory.warnings,
-    })
+    });
+    if !libraries.is_empty() {
+        record["libraries"] = Value::Array(libraries);
+    }
+    record
 }
 
 /// The options of `flashwarden library`.
@@ -461,6 +540,10 @@ pub struct LibraryOptions {
     pub cpe: Option<String>,
     pub replace: bool,
     pub output: Option<PathBuf>,
+    /// A git URL or local clone to compare the copy with (0.5.1; needs `folder`).
+    pub repo: Option<String>,
+    /// Branch, tag or commit of `repo` to read (default HEAD).
+    pub repo_ref: Option<String>,
 }
 
 /// What `flashwarden library` recorded.
@@ -470,6 +553,10 @@ pub struct LibraryResult {
     pub output: PathBuf,
     pub files: usize,
     pub added: usize,
+    /// What the comparison with `repo` found, as lines for a person.
+    pub upstream: Vec<String>,
+    /// Where a confident comparison placed the copy.
+    pub origin: Option<upstream::Origin>,
 }
 
 fn entry_yaml(entry: &libraries::Entry) -> Yaml {
@@ -486,11 +573,15 @@ fn entry_yaml(entry: &libraries::Entry) -> Yaml {
         ("copied_on", &entry.copied_on),
         ("purl", &entry.purl),
         ("cpe", &entry.cpe),
+        ("repo", &entry.repo),
+        ("commit", &entry.commit),
     ] {
         items.push((Yaml::Str(k.into()), s(v)));
     }
     let files = entry.files.iter().map(|(rel, values)| (Yaml::Str(rel.clone()), Yaml::List(values.iter().cloned().map(Yaml::Str).collect()))).collect();
     items.push((Yaml::Str("files".into()), Yaml::Map(files)));
+    items.push((Yaml::Str("modified".into()), Yaml::List(entry.modified.iter().cloned().map(Yaml::Str).collect())));
+    items.push((Yaml::Str("folder_sha256".into()), Yaml::List(entry.folder_sha256.iter().cloned().map(Yaml::Str).collect())));
     Yaml::Map(items)
 }
 
@@ -499,6 +590,12 @@ fn entry_yaml(entry: &libraries::Entry) -> Yaml {
 pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<LibraryResult> {
     if args.name.trim().is_empty() {
         return Err(Error::msg("give the library a name"));
+    }
+    if args.repo.is_some() && args.folder.is_none() {
+        return Err(Error::msg("--repo compares the files themselves: give the library's folder with --folder"));
+    }
+    if args.repo_ref.is_some() && args.repo.is_none() {
+        return Err(Error::msg("--ref: only with --repo"));
     }
     let (files, folders): (IndexMap<String, String>, Vec<String>) = match (&args.folder, &args.evidence) {
         (Some(folder), _) => {
@@ -573,7 +670,11 @@ pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<
             copied_on: lib.copied_on.clone(),
             purl: lib.purl.clone(),
             cpe: lib.cpe.clone(),
+            repo: lib.repo.clone(),
+            commit: lib.commit.clone(),
+            modified: lib.modified.clone(),
             files: IndexMap::new(),
+            folder_sha256: if args.replace { Vec::new() } else { lib.folder_sha256.clone() },
         };
         old_folders = lib.folders.clone();
         if !args.replace {
@@ -612,10 +713,70 @@ pub fn record_library(args: &LibraryOptions, notes: &mut Vec<String>) -> Result<
         values.sort();
     }
     entry.files = merged;
+    if args.folder.is_some() {
+        // the whole folder, so that a scan can tell when it changes
+        let digest = libraries::folder_digest(&files);
+        if !entry.folder_sha256.contains(&digest) {
+            entry.folder_sha256.push(digest);
+        }
+    }
+    let (mut lines, mut origin) = (Vec::new(), None);
+    if let (Some(given), Some(folder)) = (&args.repo, &args.folder) {
+        let repo = upstream::open(given, notes)?;
+        let package = upstream::package(&repo, &entry.name, args.repo_ref.as_deref().unwrap_or("HEAD"))?;
+        let mut copy = Vec::new();
+        for rel in files.keys() {
+            let path = folder.join(rel);
+            copy.push((rel.clone(), std::fs::read(&path).map_err(|e| Error::io(&path, e))?));
+        }
+        match fingerprints::match_copy(&package, &entry.name, &copy) {
+            None => lines.push("upstream: the folder has no .c or .h file to compare".into()),
+            Some(found) => {
+                lines.push(format!("upstream: {}", found.describe()));
+                match upstream::origin(&package, &found) {
+                    None => lines.push("no upstream state matches closely enough to name one; nothing was recorded from the repository".into()),
+                    Some(o) => {
+                        let mut set = vec![format!("commit {}", o.commit)];
+                        entry.commit = Some(o.commit.clone());
+                        entry.repo = o.url.clone().or_else(|| entry.repo.clone());
+                        for (slot, given, value, what) in [
+                            (&mut entry.version, &args.version, &o.version, "version"),
+                            (&mut entry.source, &args.source, &o.url, "source"),
+                            (&mut entry.license, &args.license, &o.license, "license"),
+                            (&mut entry.purl, &args.purl, &o.purl, "purl"),
+                        ] {
+                            if slot.is_none() && given.is_none() {
+                                if let Some(v) = value {
+                                    *slot = Some(v.clone());
+                                    set.push(format!("{what} {v}"));
+                                }
+                            }
+                        }
+                        lines.push(format!("matches {}; recorded {}", o.describe(), set.join(", ")));
+                        if o.commit != o.last_commit {
+                            lines.push(format!(
+                                "its files are the same at every commit up to {}; the earliest is recorded",
+                                &o.last_commit[..o.last_commit.len().min(12)]
+                            ));
+                        }
+                        entry.modified = found.changed_files.clone();
+                        if !found.changed_files.is_empty() {
+                            lines.push(format!(
+                                "modified copy: {} file(s) differ from that upstream state, recorded under 'modified': {}",
+                                found.changed_files.len(),
+                                found.changed_files.join(", ")
+                            ));
+                        }
+                        origin = Some(o);
+                    }
+                }
+            }
+        }
+    }
     // Check it the way a scan will read it, before writing.
     libraries::check_library(&entry_yaml(&entry), "library", &output)?;
     libraries::write_library(&output, &entry)?;
-    Ok(LibraryResult { entry, output, files: files.len(), added })
+    Ok(LibraryResult { entry, output, files: files.len(), added, upstream: lines, origin })
 }
 
 /// The options of `flashwarden fingerprints`.

@@ -22,6 +22,7 @@ pub mod quality;
 pub mod scan;
 pub mod settings;
 pub mod spdx3;
+pub mod upstream;
 pub mod util;
 pub mod validate;
 pub mod yaml;

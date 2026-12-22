@@ -17,8 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The Python release the Rust port is compared with, output file by output file.
-  REFERENCE: v0.4.0
+  # The release every test scan and check is compared with, output file by output
+  # file (tests whose output changed on purpose since then opt out). Up to 0.5.0
+  # this was the Python release v0.4.0, to check the Rust port.
+  REFERENCE: v0.5.0
 
 jobs:
   lint:
@@ -77,16 +79,13 @@ jobs:
           cargo "+$msrv" check --locked --all-targets
 
   compare:
-    name: Same output as the Python release
+    name: Same output as the last release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Install the Arm GNU toolchain and the check tools
@@ -95,12 +94,12 @@ jobs:
           sudo apt-get install -y -q --no-install-recommends \
             gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
             make cmake ninja-build cppcheck clang-tidy
-      - name: Install the Python release
+      - name: Build the reference release from its tag
         run: |
           git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}" "refs/tags/$REFERENCE" >/dev/null || {
-            echo "::error::tag $REFERENCE not found; the comparison needs the last Python release"; exit 1; }
-          python -m venv "$RUNNER_TEMP/reference"
-          "$RUNNER_TEMP/reference/bin/pip" install -q "flashwarden[check] @ git+https://github.com/${GITHUB_REPOSITORY}@$REFERENCE"
+            echo "::error::tag $REFERENCE not found; the comparison needs the last release"; exit 1; }
+          git clone --quiet --depth 1 --branch "$REFERENCE" "https://github.com/${GITHUB_REPOSITORY}" "$RUNNER_TEMP/reference-src"
+          cargo install --locked --quiet --path "$RUNNER_TEMP/reference-src/crates/flashwarden-cli" --root "$RUNNER_TEMP/reference"
           "$RUNNER_TEMP/reference/bin/flashwarden" --version
       - name: Run every scan and check of the tests with both, and compare their files
         run: FLASHWARDEN_REFERENCE="$RUNNER_TEMP/reference/bin/flashwarden" cargo test --locked -p flashwarden-cli

@@ -73,7 +73,7 @@ pub fn hashes(data: &[u8]) -> (String, Option<String>) {
 
 // --- building a fingerprint file from a local clone
 
-fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .args(["-c", "core.hooksPath=/dev/null", "--no-optional-locks", "-C"])
         .arg(repo)
@@ -240,6 +240,9 @@ pub struct Package {
     /// (path index, text hash, code hash, first commit, last commit)
     pub files: Vec<(usize, String, Option<String>, usize, usize)>,
     pub from: String,
+    /// The local git clone it was read from, for fingerprints made on
+    /// demand (`--repo`); None for fingerprint files.
+    pub clone: Option<PathBuf>,
 }
 
 fn package_from(value: &Value, from: &str) -> Option<Package> {
@@ -277,7 +280,13 @@ fn package_from(value: &Value, from: &str) -> Option<Package> {
         paths,
         files,
         from: from.to_string(),
+        clone: None,
     })
+}
+
+/// A package from fingerprints made in memory (as `build_package` returns them).
+pub fn package_from_value(value: &Value, from: &str) -> Option<Package> {
+    package_from(value, from)
 }
 
 fn read_file(data: &[u8], gz: bool, shown: &str) -> Result<Value> {
@@ -342,6 +351,9 @@ pub struct Match {
     pub repo: Option<String>,
     /// Newest commit the fingerprints know.
     pub head: Option<(String, String)>,
+    /// Files of the copy with a file of the same name upstream but no
+    /// matching content: changed locally (sorted).
+    pub changed_files: Vec<String>,
 }
 
 impl Match {
@@ -421,6 +433,7 @@ pub fn match_copy(package: &Package, library: &str, files: &[(String, Vec<u8>)])
     let count = package.commits.len();
     let mut cover = vec![0i64; count + 1];
     let (mut identical, mut same_code, mut changed, mut not_upstream) = (0, 0, 0, 0);
+    let mut changed_files: Vec<String> = Vec::new();
     for (name, data) in &files {
         let (text, code) = hashes(data);
         let base = base_name(name);
@@ -432,6 +445,7 @@ pub fn match_copy(package: &Package, library: &str, files: &[(String, Vec<u8>)])
             h
         } else if names.contains(&base) {
             changed += 1;
+            changed_files.push(name.clone());
             continue;
         } else {
             not_upstream += 1;
@@ -481,7 +495,10 @@ pub fn match_copy(package: &Package, library: &str, files: &[(String, Vec<u8>)])
         source: package.from.clone(),
         repo: package.repo.clone(),
         head: package.commits.last().cloned(),
+        changed_files: Vec::new(),
     };
+    changed_files.sort();
+    result.changed_files = changed_files;
     if identical + same_code > 0 && best > 0 {
         let at: Vec<usize> = totals.iter().enumerate().filter(|(_, &v)| v as usize == best).map(|(i, _)| i).collect();
         let (first, last) = (at[0], at[at.len() - 1]);
@@ -524,5 +541,26 @@ mod tests {
         assert_eq!(a.1, b.1);
         assert_ne!(a.0, b.0);
         assert_eq!(hashes(b"// only a comment\n").1, None);
+    }
+
+    #[test]
+    fn a_confident_match_names_the_files_changed_from_upstream() {
+        let files: Vec<(String, Vec<u8>)> = (1..=5).map(|i| (format!("f{i}.c"), format!("int f{i}(void) {{ return {i}; }}\n").into_bytes())).collect();
+        let package = Package {
+            name: "lib".into(),
+            repo: Some("https://example.org/lib".into()),
+            commits: vec![("aaaaaaaaaaaa".into(), "2020-01-01".into())],
+            releases: vec![("v1.0".into(), 0)],
+            paths: files.iter().map(|f| f.0.clone()).collect(),
+            files: files.iter().enumerate().map(|(i, (_, d))| (i, hashes(d).0, hashes(d).1, 0, 0)).collect(),
+            from: "test".into(),
+            clone: None,
+        };
+        let mut copy = files.clone();
+        copy[3].1 = b"int f4(void) { return 44; }\n".to_vec();
+        let found = match_copy(&package, "lib", &copy).unwrap();
+        assert!(found.confident());
+        assert_eq!(found.changed_files, ["f4.c"]);
+        assert_eq!(found.version().as_deref(), Some("1.0"));
     }
 }

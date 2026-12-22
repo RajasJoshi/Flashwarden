@@ -28,9 +28,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.5.0-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.5.0_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.5.0_amd64.deb` |
-| `flashwarden-0.5.0-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.5.0-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.5.1-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.5.1_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.5.1_amd64.deb` |
+| `flashwarden-0.5.1-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.5.1-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -43,7 +43,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.5.0 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.5.1 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -86,6 +86,8 @@ flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-
 | `--defaults FILE` | Your defaults file, if not `~/.config/flashwarden/defaults.yaml` |
 | `--no-defaults` | Ignore your defaults file and your library folder for this scan |
 | `--libraries PATH` | A library file, or a folder of them, such as one your team shares; used beside your own (repeatable) |
+| `--repo NAME=URL\|DIR` | Compare the copied library `NAME` with that git repository's history (see [Matching a copy with its upstream repository](#matching-a-copy-with-its-upstream-repository)); repeatable |
+| `--repo-ref NAME=REF` | The branch, tag or commit of `NAME`'s repository to read (default: its `HEAD`) |
 
 Exit codes: `0` complete, `1` error, `2` SBOM written but evidence is missing,
 `3` `--strict` check failed (all files are still written; the reasons are in
@@ -280,7 +282,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.5.0" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.5.1" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -322,12 +324,31 @@ scan recognises a library in any project:
   files were moved.
 
 The component then takes the list's name, version, supplier, licence, PURL,
-CPE, `source` and `copied_on`, with evidence level `declared`. Files that differ
-from the recorded hashes are counted in a note (local changes, or another
-version). A folder found by name whose files match none of the recorded hashes
-is a warning. A library the project's own `vendored` entries name (by name or
-by path) is left to them: the project wins. `summary.md` lists which libraries
-were found, where, how and whether they were used.
+CPE, `source` and `copied_on`, with evidence level `declared`. A folder found
+by name whose files match none of the recorded hashes is a warning. A library
+the project's own `vendored` entries name (by name or by path) is left to
+them: the project wins. `summary.md` lists which libraries were found, where,
+how, whether they were used, and whether the folder changed since it was
+recorded.
+
+**Modified copies.** A compiled file whose path the library list records but
+whose content is none of the recorded ones makes the component a modified
+copy: `summary.md` lists it under "Modified copies" with the changed files,
+`scan.json` gives the component a `modified` object (`against`, `files`,
+`compared`), `evidence.json` marks those files `"modified": true`, and the SBOM
+says so in the package's source information and an annotation. The same goes
+for files changed from the upstream commit a copy matches (see below). Compiled
+files the list does not record at all are counted in a note instead: run
+`flashwarden library` again to add them.
+
+**Changed since recorded.** Each scan also compares the library's whole
+folder, compiled or not, with the list. A recorded file with other content is
+always reported. For a library recorded with `--folder`, the list also keeps a
+digest of the whole folder (`folder_sha256`), so files added to or missing
+from the folder are reported too, and a folder identical to a recorded copy
+shows as `unchanged`. A change is a warning that names the files; record the
+folder again if the change is meant to stay. (A library recorded with
+`--evidence` lists only compiled files, so files added there are not news.)
 
 To record a library's hashes, from its folder in a project or from a scan:
 
@@ -346,6 +367,50 @@ name; add `--folder-name ctr_lib` for others.
 A team can keep a shared library folder in git and point to it with
 `libraries:` in `defaults.yaml` or `--libraries PATH`. Two libraries of the same
 name in the lists in use are an error.
+
+### Matching a copy with its upstream repository
+
+When you know (or suspect) which git repository a library was copied from,
+name it and Flashwarden places the copy in that repository's history, the same
+way it compares FreeModbus and libopencm3 with their bundled fingerprints, but
+for any repository and only when you ask. Nothing is downloaded otherwise and
+no database is kept: a URL is cloned (bare) into
+`~/.cache/flashwarden/repos/` (`$XDG_CACHE_HOME/flashwarden/repos/`) and
+fetched again on later runs; a local clone is read as it is.
+
+```fish
+flashwarden library c_lib --folder ~/work/Application/third_party/c_lib \
+    --repo https://git.example.com/firmware/c_lib.git
+flashwarden library freemodbus --folder Middlewares/freemodbus \
+    --repo https://github.com/cwalter-at/freemodbus --ref master
+flashwarden scan --cubeide Application/ --config Release \
+    --repo FreeModbus=https://github.com/cwalter-at/freemodbus -o out/
+```
+
+With `flashwarden library ... --repo`, a confident match (at least 3 files and
+80% of those that exist upstream, current at the same commit) is recorded in
+the library file: `commit` (the first upstream commit at which the copy's
+files were all current), `repo`, and, where they are not set yet, `version`
+(the release tag in range, without a leading `v`), `source`, `license` (from
+the repository's LICENSE or COPYING file at that commit) and, for GitHub
+repositories, `purl` (`pkg:github/OWNER/REPO@TAG`, or `@COMMIT` with no
+release). Files of the copy that differ from that commit go under `modified`,
+so every later scan reports the copy as modified. Without a confident match,
+the comparison is printed and nothing is recorded from it. `--ref` reads
+another branch or tag; by default the repository's `HEAD` and its main line.
+
+With `flashwarden scan --repo NAME=URL`, the component named `NAME` (case does
+not matter; the name in `summary.md`, or a library key such as `freemodbus`)
+is compared with that repository instead of any bundled fingerprints. A
+confident match gives the version as above (evidence level `inferred`), the
+upstream commit (`upstream_commit` in `scan.json`), a download address and, if
+the component states no licence, the repository's. A component whose version
+is already known keeps it; the comparison then only adds the commit and marks
+changed files. A `--repo` name that matches no copied library is a warning.
+
+Private repositories work as `git` itself works for you (SSH keys, a
+credential helper). An address with a user name or password in it is recorded
+without them.
 
 ## Settings file
 
@@ -485,7 +550,9 @@ flashwarden scan --cubeide . --fingerprints mine.json.gz -o out/
 ```
 
 The key (`libopencm3`) is the library's key in the SBOM, or the component's
-name. `--no-fingerprints` turns the comparison off.
+name. `--no-fingerprints` turns the comparison off. To compare a copy with a
+repository just once, without a fingerprint file, use `--repo` (see
+[Matching a copy with its upstream repository](#matching-a-copy-with-its-upstream-repository)).
 
 ## Check by hand
 
@@ -563,7 +630,14 @@ library Flashwarden knows.
   if you build fingerprints for them. A copy heavily edited or reorganised file
   by file may match nothing; it then goes to "Check by hand".
 - An inferred version is a best match, not proof. Confirm it before relying on
-  it for CVE matching.
+  it for CVE matching. The same holds for a commit and release recorded by
+  `flashwarden library --repo`.
+- `--repo` reads one branch's main line (first parents). A copy taken from a
+  side branch or a release branch is found only with `--ref` naming it. A
+  library whose upstream repository has no tags gets a commit but no version.
+- Modified-copy marking compares files with what was recorded, or with the
+  upstream commit matched; it says which files differ, not how, or whether a
+  change matters for security.
 - Opaque components are taken on your word. Only the SHA-256 of `file` is
   checked, when you give one.
 - An evidence level says where a version came from, not that the files match
@@ -613,7 +687,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.5.0-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.5.1-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM

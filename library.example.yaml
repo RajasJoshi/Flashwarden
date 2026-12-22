@@ -11,6 +11,13 @@ source: https://git.example.com/c_lib      # where it was copied from: URL or te
 copied_on: "2021-03"                       # "YYYY", "YYYY-MM" or "YYYY-MM-DD", in quotes
 # purl: pkg:generic/c_lib
 # cpe: cpe:2.3:a:example:c_lib:*:*:*:*:*:*:*:*
+# Written by 'flashwarden library c_lib --folder DIR --repo URL' on a confident match:
+# repo: https://git.example.com/c_lib.git             # upstream git repository
+# commit: 9462ad85e7aba28ae27c4fae45520dbaa59b50ae     # first upstream commit the copy matches
+# modified: [ctr_lib/ramp/ramp.c]                      # files changed from that commit
+# Written by 'flashwarden library --folder': the whole folder's digest, one per copy,
+# so a scan can tell when a copy's folder changed since it was recorded.
+# folder_sha256: ["3333333333333333333333333333333333333333333333333333333333333333"]
 files:                      # path inside the library: SHA-256, or a list for several copies
   ctr_lib/ramp/ramp.c: "0000000000000000000000000000000000000000000000000000000000000000"
   ctr_lib/ramp/ramp.h:

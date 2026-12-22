@@ -3,8 +3,9 @@
 //! arm-none-eabi-gcc, the flashwarden binary, and readers for its output.
 //!
 //! With FLASHWARDEN_REFERENCE set to another flashwarden program (such as the
-//! Python release 0.4.0), every `scan` and `check` these tests run is run with
-//! it too, and their exit codes and output files must agree.
+//! last release), every `scan` and `check` these tests run is run with it
+//! too, and their exit codes and output files must agree. A test whose output
+//! changed on purpose since that release says so with `T::changed_since_reference`.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +46,9 @@ pub struct T {
     _dir: tempfile::TempDir,
     pub tmp: PathBuf,
     pub xdg: PathBuf,
+    /// Cache folder (XDG_CACHE_HOME): clones made for --repo go there.
+    pub cache: PathBuf,
+    compare: std::cell::Cell<bool>,
 }
 
 impl T {
@@ -55,7 +59,14 @@ impl T {
         std::fs::create_dir_all(&tmp).unwrap();
         let xdg = base.join("config");
         std::fs::create_dir_all(&xdg).unwrap();
-        T { _dir: dir, tmp, xdg }
+        let cache = base.join("cache");
+        T { _dir: dir, tmp, xdg, cache, compare: std::cell::Cell::new(true) }
+    }
+
+    /// This test's output differs from the reference release's on purpose
+    /// (named in the CHANGELOG): do not compare with it.
+    pub fn changed_since_reference(&self) {
+        self.compare.set(false);
     }
 
     /// ~/.config/flashwarden for this test (not made).
@@ -69,7 +80,7 @@ impl T {
 
     fn command(&self, program: &str, args: &[String]) -> Command {
         let mut c = Command::new(program);
-        c.args(args).env("XDG_CONFIG_HOME", &self.xdg).env("SOURCE_DATE_EPOCH", EPOCH).env_remove("GITHUB_ACTIONS");
+        c.args(args).env("XDG_CONFIG_HOME", &self.xdg).env("XDG_CACHE_HOME", &self.cache).env("SOURCE_DATE_EPOCH", EPOCH).env_remove("GITHUB_ACTIONS");
         c
     }
 
@@ -80,7 +91,7 @@ impl T {
         let code = out.status.code().unwrap_or(-1);
         let result = (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
         if let Ok(reference) = std::env::var("FLASHWARDEN_REFERENCE") {
-            if !reference.is_empty() {
+            if !reference.is_empty() && self.compare.get() {
                 self.compare(&reference, &args, code);
             }
         }

@@ -38,8 +38,14 @@ fn source_info(comp: &Component) -> Option<String> {
     if let Some(on) = &comp.copied_on {
         parts.push(format!("copied on {on}"));
     }
+    if let Some(commit) = &comp.upstream_commit {
+        parts.push(format!("upstream commit {commit}"));
+    }
     if comp.origin().is_some() && comp.version.is_none() {
         parts.push("no version was recorded for this copy".into());
+    }
+    if let Some(m) = &comp.modified {
+        parts.push(format!("modified copy: {} of {} file(s) differ from {}", m.files.len(), m.compared, m.against));
     }
     if parts.is_empty() {
         None
@@ -149,6 +155,7 @@ fn license_source(from: &str) -> String {
         "LICENSE file" => "the LICENSE file in its folder (observed)",
         "flashwarden.yaml" => "flashwarden.yaml (declared)",
         "library list" => "your library list (declared)",
+        "upstream LICENSE file" => "the licence file of the upstream repository at the commit the copy matches (inferred)",
         "defaults.yaml" => "your defaults.yaml, for all your code (declared)",
         "--license" => "the --license option (declared)",
         "known package" => "the known licence of this package, not read from its files",

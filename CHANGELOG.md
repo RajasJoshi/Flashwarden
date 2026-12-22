@@ -2,6 +2,49 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.5.1 (2026-12-21)
+
+Library handling: copied libraries are compared with what was recorded and,
+when you ask, with their upstream repository, and changed copies are marked.
+
+- Modified copies: a library-list copy whose compiled files differ from the
+  recorded ones, or a copy whose files differ from the upstream commit it
+  matches, is listed in `summary.md` under "Modified copies" with the changed
+  files. `scan.json` gives the component a `modified` object, `evidence.json`
+  marks the files `"modified": true`, and the SBOM states it in
+  `software_sourceInfo` and an annotation. (This replaces the note that only
+  counted the differing files.) Compiled files the list does not record get a
+  note to record them.
+- Changed since recorded: each scan compares a library's whole folder with your
+  library list. `flashwarden library --folder` now records a digest of the
+  folder (`folder_sha256`), so files changed, added or missing since then are
+  warned about by name; `summary.md`'s library table has a "Since recorded"
+  column and `scan.json` a `libraries` list with the details.
+- New `flashwarden library NAME --folder DIR --repo URL|DIR [--ref REF]`:
+  compares the copy with that git repository's history (cloned into
+  `~/.cache/flashwarden/repos/`, fetched again each time; no database) and, on a
+  confident match, records `commit`, `repo` and, where not set, `version`,
+  `source`, `license` (from the repository's licence file at that commit) and,
+  for GitHub, `purl`. Files changed from that commit are recorded under
+  `modified`.
+- New `flashwarden scan --repo NAME=URL|DIR` (repeatable) and `--repo-ref
+  NAME=REF`: the same comparison for a component of the scan, used instead of
+  the bundled fingerprints for it. A confident match sets the version
+  (inferred), the upstream commit (`upstream_commit` in `scan.json`), a download
+  address and, when the component states none, the licence.
+- Library files take the new keys `repo`, `commit`, `modified` and
+  `folder_sha256`. Older library files are read as before; a file with the new
+  keys needs 0.5.1 or later.
+- An origin in `summary.md` and the SBOM names the upstream commit, when one is
+  recorded.
+- `scan.json`: `modified`, `upstream_commit` and `libraries` appear only when
+  there is something to say, so other scans' files are unchanged.
+- API: `commands::ScanOptions` has `repo` and `repo_ref`, `LibraryOptions` has
+  `repo` and `repo_ref` (JSON: the same names); new module `upstream`.
+- CI compares the output of every test scan and check with the 0.5.0 release
+  (built from its tag) instead of the Python 0.4.0, apart from tests whose
+  output changed on purpose in this release.
+
 ## 0.5.0 (2026-12-20)
 
 Flashwarden is now written in Rust and ships as one static binary. What it
