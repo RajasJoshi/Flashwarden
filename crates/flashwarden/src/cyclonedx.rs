@@ -157,7 +157,7 @@ pub fn firmware(inventory: &Inventory, build: &Build) -> Value {
     let outputs = spdx3::outputs(inventory, build);
     let elf = outputs.iter().find(|(p, _, _)| util::suffix(p) == ".elf");
     let mut c = Map::new();
-    c.insert("type".into(), json!("firmware"));
+    c.insert("type".into(), json!(if inventory.system.is_some() { "operating-system" } else { "firmware" }));
     c.insert("bom-ref".into(), json!("firmware"));
     if let Some(s) = known_name(Some(&inventory.supplier)) {
         c.insert("supplier".into(), json!({"name": s}));
@@ -204,6 +204,12 @@ fn licenses(comp: &Component) -> Vec<Value> {
 }
 
 fn kind(comp: &Component) -> &'static str {
+    match comp.purpose.as_deref() {
+        Some("operating-system") => return "operating-system",
+        Some("firmware") => return "firmware",
+        Some("application") => return "application",
+        _ => {}
+    }
     match comp.category.as_str() {
         "first-party" => "application",
         "toolchain" if comp.key == "gcc" => "application",
@@ -281,7 +287,19 @@ pub fn component(comp: &Component, bom_ref: &str) -> Value {
     if let Some(b) = comp.linked_bytes {
         props.push(property("linked_bytes", b.to_string()));
     }
-    props.push(property("files", comp.files.len().to_string()));
+    if comp.packages.is_empty() {
+        props.push(property("files", comp.files.len().to_string()));
+    } else {
+        // a Linux image's component: its packages in the image (0.7.0)
+        let names: Vec<String> = comp.packages.iter().map(|p| p.name.clone()).collect();
+        props.push(property("packages", names.join(" ")));
+    }
+    if let Some(layer) = &comp.layer {
+        props.push(property("layer", layer.clone()));
+    }
+    for more in &comp.more_cpes {
+        props.push(property("cpe", more.clone()));
+    }
     if comp.binary_only() {
         props.push(property("binary_only", "true"));
         props.push(property("declared_by", comp.declared_by()));

@@ -157,6 +157,8 @@ fn license_source(from: &str) -> String {
         "library list" => "your library list (declared)",
         "upstream LICENSE file" => "the licence file of the upstream repository at the commit the copy matches (inferred)",
         "supplier SBOM" => "the supplier's own SBOM (declared by the supplier)",
+        "Yocto's license.manifest" => "the recipe's LICENSE, as Yocto's license.manifest lists it for the image's packages (declared by the build)",
+        "Buildroot's package information" => "the package's LICENSE as Buildroot gives it (declared by the build)",
         "defaults.yaml" => "your defaults.yaml, for all your code (declared)",
         "--license" => "the --license option (declared)",
         "known package" => "the known licence of this package, not read from its files",
@@ -232,7 +234,7 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
             ("name", json!(inventory.product)),
             ("software_packageVersion", opt(inventory.version.clone())),
             ("suppliedBy", opt(supplied)),
-            ("software_primaryPurpose", json!("firmware")),
+            ("software_primaryPurpose", json!(if inventory.system.is_some() { "operatingSystem" } else { "firmware" })),
             ("verifiedUsing", elf.as_ref().map(|(a, b)| hashes(a, Some(b))).unwrap_or(Value::Null)),
         ],
     );
@@ -253,12 +255,17 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
     let mut compiler: Option<String> = None;
     let incomplete = if inventory.incomplete.is_empty() { None } else { Some("incomplete") };
     for (index, comp) in inventory.components.iter().enumerate() {
-        let purpose = match comp.category.as_str() {
-            "first-party" => "application",
-            // the compiler program: a build tool, used via usesTool
-            "toolchain" if comp.key == "gcc" => "application",
-            "opaque" if comp.shipped.as_deref() == Some("separately") => "firmware",
-            _ => "library",
+        let purpose = match (comp.purpose.as_deref(), comp.category.as_str()) {
+            (Some("operating-system"), _) => "operatingSystem",
+            (Some("firmware"), _) => "firmware",
+            (Some("application"), _) => "application",
+            _ => match comp.category.as_str() {
+                "first-party" => "application",
+                // the compiler program: a build tool, used via usesTool
+                "toolchain" if comp.key == "gcc" => "application",
+                "opaque" if comp.shipped.as_deref() == Some("separately") => "firmware",
+                _ => "library",
+            },
         };
         let supplied = organisation(&mut writer, &mut orgs, comp.supplier.as_deref());
         let package = writer.add(
@@ -275,10 +282,17 @@ pub fn document(inventory: &Inventory, build: &Build, include_files: bool) -> Va
                 ("validUntilTime", opt(comp.support_end.as_ref().map(|d| format!("{d}T23:59:59Z")))),
                 (
                     "externalIdentifier",
-                    comp.cpe
-                        .as_ref()
-                        .map(|c| json!([{"type": "ExternalIdentifier", "externalIdentifierType": "cpe23", "identifier": c}]))
-                        .unwrap_or(Value::Null),
+                    if comp.cpe.is_none() {
+                        Value::Null
+                    } else {
+                        Value::Array(
+                            comp.cpe
+                                .iter()
+                                .chain(comp.more_cpes.iter())
+                                .map(|c| json!({"type": "ExternalIdentifier", "externalIdentifierType": "cpe23", "identifier": c}))
+                                .collect(),
+                        )
+                    },
                 ),
                 ("verifiedUsing", comp.sha256.as_ref().filter(|s| !s.is_empty()).map(|s| hashes(s, comp.sha512.as_deref())).unwrap_or(Value::Null)),
                 ("software_copyrightText", if comp.category != "first-party" { opt(copyright(comp)) } else { Value::Null }),

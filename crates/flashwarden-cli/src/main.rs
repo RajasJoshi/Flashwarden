@@ -13,7 +13,7 @@ use flashwarden::{validate, VERSION};
 #[command(
     name = "flashwarden",
     subcommand_required = false,
-    about = "Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware (STM32CubeIDE, Zephyr, Make and CMake builds)",
+    about = "Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware (STM32CubeIDE, Zephyr, Make and CMake builds) and Linux images (Yocto, Buildroot)",
     disable_version_flag = true,
     infer_long_args = true
 )]
@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Scan a built project and write an SBOM
+    /// Scan a built project or Linux image and write an SBOM
     Scan(ScanArgs),
     /// Make a fingerprint file from local git clones of libraries
     Fingerprints(FingerprintArgs),
@@ -43,7 +43,7 @@ enum Command {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("source").required(true).args(["cubeide", "zephyr", "make", "cmake"])))]
+#[command(group(ArgGroup::new("source").required(true).args(["cubeide", "zephyr", "make", "cmake", "yocto", "buildroot"])))]
 struct ScanArgs {
     /// STM32CubeIDE project folder (build it first)
     #[arg(long, value_name = "DIR")]
@@ -57,6 +57,21 @@ struct ScanArgs {
     /// CMake build folder, built with CMAKE_EXPORT_COMPILE_COMMANDS=ON
     #[arg(long, value_name = "BUILD")]
     cmake: Option<PathBuf>,
+    /// Yocto build folder (where conf/ and tmp/ are), its TMPDIR or deploy folder, or an image's license.manifest; build the image first
+    #[arg(long, value_name = "BUILD")]
+    yocto: Option<PathBuf>,
+    /// With --yocto: the image, e.g. core-image-minimal (default: the only one, else the newest)
+    #[arg(long, value_name = "NAME")]
+    yocto_image: Option<String>,
+    /// With --yocto: the JSON of the cve-check or vex class for the image (default: found in deploy/images)
+    #[arg(long, value_name = "FILE")]
+    yocto_cve: Option<PathBuf>,
+    /// Buildroot output folder (O=), or a Buildroot tree built in place; needs show-info.json (make show-info > show-info.json) or legal-info
+    #[arg(long, value_name = "OUTPUT")]
+    buildroot: Option<PathBuf>,
+    /// With --buildroot: the JSON that make show-info writes (default: show-info.json in the output folder)
+    #[arg(long, value_name = "FILE")]
+    show_info: Option<PathBuf>,
     /// CubeIDE build configuration, e.g. Release
     #[arg(long)]
     config: Option<String>,
@@ -342,6 +357,11 @@ fn scan(a: ScanArgs) -> ExitCode {
         zephyr: a.zephyr,
         make: a.make,
         cmake: a.cmake,
+        yocto: a.yocto,
+        yocto_image: a.yocto_image,
+        yocto_cve: a.yocto_cve,
+        buildroot: a.buildroot,
+        show_info: a.show_info,
         config: a.config,
         build_dir: a.build_dir,
         compile_commands: a.compile_commands,
@@ -571,5 +591,7 @@ mod tests {
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert!(Cli::try_parse_from(["flashwarden", "scan", "--cubeide", "a", "--zephyr", "b"]).is_err());
         assert!(Cli::try_parse_from(["flashwarden", "scan", "--cube", "a"]).is_ok());
+        assert!(Cli::try_parse_from(["flashwarden", "scan", "--yocto", "a", "--buildroot", "b"]).is_err());
+        assert!(Cli::try_parse_from(["flashwarden", "scan", "--buildroot", "b", "--show-info", "s.json"]).is_ok());
     }
 }

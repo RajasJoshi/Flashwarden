@@ -18,3 +18,9 @@
   vulnerabilities are in, so that the linker map can show whether that code is
   in the image, and (0.6.1) which only affect FreeRTOS ports that use the
   MPU. It is not a vulnerability database.
+- `spdx-licenses.txt` (0.7.0): the licence IDs of the SPDX License List, taken
+  from https://github.com/spdx/license-list-data (`json/licenses.json`,
+  release date 2026-11-25, commit `8ef412df51e7`), one per line, deprecated IDs
+  marked. Used to turn the licence names Yocto and Buildroot use into SPDX
+  expressions. Only the IDs are kept; for the licensing of the SPDX License List
+  see https://github.com/spdx/license-list-XML.

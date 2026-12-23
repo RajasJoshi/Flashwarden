@@ -16,7 +16,9 @@ which vulnerabilities reach the image; see
 
 Handles **C firmware, bare metal or FreeRTOS, built with STM32CubeIDE managed
 builds, Makefiles or CMake** (STM32CubeMX's Makefile and CMake projects
-included), and **Zephyr** build folders. `flashwarden check` builds the
+included), and **Zephyr** build folders, and (0.7.0) **Linux images built
+with Yocto or Buildroot**; see [Linux images](#linux-images-yocto-and-buildroot).
+`flashwarden check` builds the
 project, writes and checks its SBOM and runs code checks (compiler warnings,
 cppcheck with optional MISRA, clang-tidy, complexity, stack usage), locally or
 as a GitHub Action; see [Firmware check](#firmware-check).
@@ -31,9 +33,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.6.1-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.6.1_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.6.1_amd64.deb` |
-| `flashwarden-0.6.1-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.6.1-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.7.0-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.7.0_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.7.0_amd64.deb` |
+| `flashwarden-0.7.0-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.7.0-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -46,7 +48,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.6.1 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.7.0 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -65,6 +67,8 @@ flashwarden scan --zephyr path/to/build -o out/     # sysbuild: one SBOM per ima
 flashwarden scan --make path/to/project -o out/     # needs compile_commands.json, see below
 flashwarden scan --cmake path/to/build -o out/      # the CMake build folder
 flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-id "$CI_RUN" -o out/
+flashwarden scan --yocto path/to/build --cve -o out/    # a Yocto image, see Linux images
+flashwarden scan --buildroot path/to/output --cve -o out/
 ```
 
 | Output | Contents |
@@ -144,6 +148,87 @@ bear -- make; and flashwarden scan --make . -o out-make/
 cmake -B cmake-build -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake
 cmake --build cmake-build; and flashwarden scan --cmake cmake-build -o out-cmake/
 ```
+
+## Linux images: Yocto and Buildroot
+
+A Linux image has no linker map; its build system already records what went
+into it. `scan --yocto` and `scan --buildroot` read those records, with no extra
+build step for Yocto and one `make show-info` for Buildroot, and write the same
+files as for firmware: `firmware.spdx.json`, `summary.md`, `evidence.json`,
+`scan.json` and, with `--cyclonedx` or `--cve`, `firmware.cdx.json` and the VEX
+files. The image is the root element (SPDX purpose `operatingSystem`,
+CycloneDX type `operating-system`), the kernel is marked as the operating
+system and boot loaders (U-Boot, TF-A, OP-TEE, imx-boot ...) as firmware.
+
+```sh
+# Yocto: after bitbake <image>; the build folder (where conf/ and tmp/ are),
+# TMPDIR, its deploy folder, or an image's license.manifest
+flashwarden scan --yocto build/ --yocto-image core-image-minimal --cve -o out/
+
+# Buildroot: in the Buildroot tree (add O=... for an output folder)
+make show-info > output/show-info.json
+flashwarden scan --buildroot output/ --cve -o out/
+```
+
+| Option | What it does |
+| --- | --- |
+| `--yocto BUILD` | Yocto build folder, TMPDIR, deploy folder or `license.manifest` |
+| `--yocto-image NAME` | The image, with or without the machine (default: the only one, else the newest, with a warning) |
+| `--yocto-cve FILE` | The `cve-check` or `vex` class's JSON for the image, if it is not in `deploy/images/<machine>/` |
+| `--buildroot OUTPUT` | Buildroot output folder (`O=`), or a Buildroot tree built in place |
+| `--show-info FILE` | `make show-info`'s JSON, if it is not `show-info.json` in the output folder |
+
+What is read, and why:
+
+- **Yocto `license.manifest`** (always written, in
+  `tmp/deploy/licenses/<image>/`): every package in the image with its recipe,
+  version and licence. Packages are grouped by recipe, so a component is a
+  recipe (busybox) with its packages listed (busybox, busybox-syslog);
+  package groups are left out. `image_license.manifest` beside it adds the
+  kernel and boot loader deployed beside the root file system.
+- **Yocto `cve-check` or `vex` JSON** (`deploy/images/<machine>/<image>.json`,
+  written when `INHERIT += "vex"` or `INHERIT += "cve-check"` is in
+  `local.conf`): the CPE products of each recipe (`CVE_PRODUCT`, which can
+  name several, such as curl's `haxx:curl` and `haxx:libcurl`; all are looked
+  up) and what the recipes record: **Patched** by a patch (`fixed`, naming the
+  patch), **Ignored** (`CVE_STATUS`: `not_affected` with Yocto's reason;
+  `not-applicable-config` and `not-applicable-platform` map to
+  `vulnerable_code_not_present`, `cpe-incorrect` to `component_not_present`;
+  others such as `disputed` have no VEX justification and say why in the
+  impact statement) and **Unpatched**. Without the JSON each recipe's CPE
+  product is its name with any vendor, as Yocto does when `CVE_PRODUCT` is not
+  set, and the scan says so.
+- **Buildroot `make show-info`**: each target package with its version,
+  licences, `cpe-id`, `IGNORE_CVES` (stated as `not_affected`, by Buildroot),
+  download location and dependencies (SPDX `dependsOn`). Host packages are
+  left out. Without it, `legal-info/manifest.csv` gives packages, versions,
+  licences and sources, but no CPEs, so no vulnerabilities can be looked up.
+- **The processor**: Yocto's cross compiler recipe (`gcc-cross-<arch>`),
+  Buildroot's `BR2_ARCH` in `.config`. A CPE criterion for another processor
+  (target_hw `x64` for an aarch64 image) does not match.
+
+Vulnerabilities are looked up as for firmware: in the NVD by CPE, with
+`--cve-offline` and `--cve-data`, and no bundled database. Yocto versions such
+as `6.6.52+git` are compared as `6.6.52`, as Yocto's own check does. A
+recipe's patch or `CVE_STATUS`, or Buildroot's `IGNORE_CVES`, decides a match
+(statements say `by Yocto` or `by Buildroot`); one Yocto reports unpatched but
+the records here do not put in range is under investigation. Licence names
+(`GPLv2`, `GPL-2.0+`, `GPL-2.0-with-GCC-exception`, Buildroot's `GPL-2.0+
+(programs), LGPL-2.1+ (libraries)`) become SPDX expressions; names that are not
+SPDX IDs become `LicenseRef-` and the SBOM keeps the original text.
+
+`flashwarden.yaml` in the build folder (or `--settings`) works as for
+firmware for `supplier`, `contact`, `product`, `version`, `variant`,
+`overrides` (by component name, which is the recipe for Yocto and the package
+for Buildroot: version and licence) and `vex`.
+The build ID is `--build-id`, else the SHA-256 of the first root file system
+image. Without `NVD_API_KEY` the NVD allows one request every 6 seconds and an
+image needs one lookup per CPE product, so the first `--cve` run of a large
+image can take many minutes; answers are cached for 24 hours.
+
+Not yet read: Yocto's own SPDX documents (`create-spdx`), buildhistory and the
+files inside packages; Buildroot's `pkg-stats`. `flashwarden check` and the
+GitHub Action do not build Yocto or Buildroot images.
 
 ## Firmware check
 
@@ -304,7 +389,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.6.1" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.7.0" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -951,7 +1036,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.6.1-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.7.0-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM

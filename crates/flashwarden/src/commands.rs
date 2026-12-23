@@ -2,6 +2,7 @@
 //! The `scan`, `library` and `fingerprints` commands, as functions: they
 //! write the same files whether the command line or a program calls them.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -13,10 +14,10 @@ use crate::libraries::{self, Defaults, Library};
 use crate::scan::{self, Inventory};
 use crate::settings::{self, CliValues};
 use crate::yaml::Yaml;
-use crate::{compiledb, cubeide, cyclonedx, fingerprints, spdx3, upstream, util, vulns, zephyr, Error, Result, VERSION};
+use crate::{compiledb, cubeide, cyclonedx, fingerprints, linux, spdx3, upstream, util, vulns, zephyr, Error, Result, VERSION};
 
-/// The options of `flashwarden scan`. Exactly one of cubeide, zephyr, make
-/// and cmake names the build.
+/// The options of `flashwarden scan`. Exactly one of cubeide, zephyr, make,
+/// cmake, yocto and buildroot names the build.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScanOptions {
@@ -24,6 +25,17 @@ pub struct ScanOptions {
     pub zephyr: Option<PathBuf>,
     pub make: Option<PathBuf>,
     pub cmake: Option<PathBuf>,
+    /// A Yocto build folder (TOPDIR), its TMPDIR or deploy folder, or an
+    /// image's license.manifest (0.7.0).
+    pub yocto: Option<PathBuf>,
+    /// With yocto: the image, e.g. core-image-minimal (default: the only or newest one).
+    pub yocto_image: Option<String>,
+    /// With yocto: the cve-check or vex class's JSON for the image, if not found.
+    pub yocto_cve: Option<PathBuf>,
+    /// A Buildroot output folder (O=), or a Buildroot tree built in place (0.7.0).
+    pub buildroot: Option<PathBuf>,
+    /// With buildroot: `make show-info`'s JSON, if not show-info.json in the output folder.
+    pub show_info: Option<PathBuf>,
     pub config: Option<String>,
     pub build_dir: Option<PathBuf>,
     pub compile_commands: Option<PathBuf>,
@@ -100,16 +112,32 @@ pub fn path_pairs(maps: &[String], message: &str) -> Result<Vec<(String, String)
 /// per image.
 pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
     let path_map = path_pairs(&args.path_map, "--path-map needs OLD=NEW")?;
-    let given: Vec<&str> = [("cubeide", &args.cubeide), ("zephyr", &args.zephyr), ("make", &args.make), ("cmake", &args.cmake)]
-        .iter()
-        .filter(|(_, v)| v.is_some())
-        .map(|(k, _)| *k)
-        .collect();
+    let given: Vec<&str> = [
+        ("cubeide", &args.cubeide),
+        ("zephyr", &args.zephyr),
+        ("make", &args.make),
+        ("cmake", &args.cmake),
+        ("yocto", &args.yocto),
+        ("buildroot", &args.buildroot),
+    ]
+    .iter()
+    .filter(|(_, v)| v.is_some())
+    .map(|(k, _)| *k)
+    .collect();
     if given.len() != 1 {
-        return Err(Error::msg("give one of --cubeide, --zephyr, --make or --cmake"));
+        return Err(Error::msg("give one of --cubeide, --zephyr, --make, --cmake, --yocto or --buildroot"));
     }
     if let Some(bad) = args.cve_source.iter().find(|s| !vulns::SOURCES.contains(&s.as_str())) {
         return Err(Error::msg(format!("unknown vulnerability source '{bad}' (known: {})", vulns::SOURCES.join(", "))));
+    }
+    if args.yocto.is_none() && (args.yocto_image.is_some() || args.yocto_cve.is_some()) {
+        return Err(Error::msg("--yocto-image and --yocto-cve: only with --yocto"));
+    }
+    if args.buildroot.is_none() && args.show_info.is_some() {
+        return Err(Error::msg("--show-info: only with --buildroot"));
+    }
+    if args.yocto.is_some() || args.buildroot.is_some() {
+        return Ok(vec![run_linux(args, &path_map, quiet)?]);
     }
     let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
     let kind = if args.make.is_some() {
@@ -362,6 +390,202 @@ fn run_one(
     Ok(ScanRecord { output: output.to_path_buf(), code, inventory, problems, vulnerabilities: report })
 }
 
+/// Options that only firmware builds use: given for a Linux image, they are an error.
+fn firmware_only(args: &ScanOptions) -> Vec<&'static str> {
+    [
+        ("--config", args.config.is_some()),
+        ("--build-dir", args.build_dir.is_some()),
+        ("--compile-commands", args.compile_commands.is_some()),
+        ("--map", args.map.is_some()),
+        ("--elf", args.elf.is_some()),
+        ("--include-files", args.include_files),
+        ("--fingerprints", !args.fingerprints.is_empty()),
+        ("--repo", !args.repo.is_empty()),
+        ("--repo-ref", !args.repo_ref.is_empty()),
+        ("--supplier-sbom", !args.supplier_sbom.is_empty()),
+        ("--path-map", !args.path_map.is_empty()),
+    ]
+    .iter()
+    .filter(|(_, set)| *set)
+    .map(|(n, _)| *n)
+    .collect()
+}
+
+/// Scan a Linux image built with Yocto or Buildroot and write its files
+/// (0.7.0): the same files as for firmware.
+fn run_linux(args: &ScanOptions, _path_map: &[(String, String)], quiet: bool) -> Result<ScanRecord> {
+    let wrong = firmware_only(args);
+    if !wrong.is_empty() {
+        return Err(Error::msg(format!("{}: only for firmware builds, not with --yocto or --buildroot", wrong.join(", "))));
+    }
+    let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
+    let image = match (&args.yocto, &args.buildroot) {
+        (Some(p), _) => linux::read_yocto(p, args.yocto_image.as_deref(), args.yocto_cve.as_deref())?,
+        (_, Some(p)) => linux::read_buildroot(p, args.show_info.as_deref())?,
+        _ => return Err(Error::msg("give --yocto or --buildroot")),
+    };
+    let build = image.build.clone();
+    let (settings_path, settings_notes) = project_settings(args.settings.as_deref(), &build.project_dir);
+    let cli = CliValues { supplier: args.supplier.clone(), contact: args.contact.clone(), license: args.license.clone() };
+    if let Some(l) = cli.license.as_ref().filter(|l| !l.is_empty()) {
+        settings::check_license(l, "--license must be an SPDX licence expression")?;
+    }
+    let (defaults_path, defaults) = read_defaults(args)?;
+    let project = settings::load_config(settings_path.as_deref())?;
+    let config = settings::merge_settings(project, settings_path.as_deref(), &defaults, defaults_path.as_deref(), &cli, Vec::new());
+    let mut warnings = image.warnings.clone();
+    let supplier = config.supplier.clone().unwrap_or_else(|| "NOASSERTION".into());
+    if supplier == "NOASSERTION" {
+        warnings
+            .push("no supplier set; add 'supplier' to ~/.config/flashwarden/defaults.yaml (every project) or to a flashwarden.yaml in the build folder".into());
+    }
+    let mut components = image.components.clone();
+    for o in &config.overrides {
+        let hits: Vec<usize> = (0..components.len())
+            .filter(|&i| o.component.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&components[i].name) || c == components[i].key))
+            .collect();
+        if hits.is_empty() {
+            warnings.push(format!("override for '{}' matched no component", o.component.as_deref().unwrap_or("None")));
+        }
+        for i in hits {
+            let comp = &mut components[i];
+            if let Some(v) = &o.version {
+                comp.notes.push(format!("version set in flashwarden.yaml (the build says: {})", comp.version.as_deref().unwrap_or("None")));
+                comp.version = Some(v.clone());
+                comp.cve_version = None;
+                comp.version_from = Some("settings".into());
+                comp.version_detail = None;
+                let with = |c: &str| match vulns::cpe_parts(c) {
+                    Some(_) => {
+                        let mut fields: Vec<String> = c.split(':').map(String::from).collect();
+                        fields[5] = v.replace(':', "\\:");
+                        fields.join(":")
+                    }
+                    None => c.to_string(),
+                };
+                comp.cpe = comp.cpe.as_deref().map(with);
+                comp.more_cpes = comp.more_cpes.iter().map(|c| with(c)).collect();
+            }
+            if let Some(l) = &o.license {
+                comp.concluded_license = Some(l.clone());
+                comp.concluded_from = Some("settings".into());
+            }
+        }
+    }
+    let mut inventory = Inventory {
+        product: config.product.clone().unwrap_or_else(|| image.product.clone()),
+        version: config.version.clone(),
+        supplier,
+        components,
+        warnings,
+        incomplete: image.incomplete.clone(),
+        depends: image.depends.clone(),
+        contact: config.contact.clone(),
+        variant: config.variant.clone(),
+        settings_from: config.from.clone(),
+        license: config.license.clone(),
+        hints: image.hints.clone(),
+        system: Some(image.system.clone()),
+        target_arch: Some(image.arch.clone()),
+        inputs: image.inputs.clone(),
+        ..Default::default()
+    };
+    inventory.warnings.extend(settings_notes);
+    inventory.images.extend(args.image.iter().map(|p| util::resolve(p)));
+    let missing: Vec<String> = inventory.images.iter().filter(|p| !p.is_file()).map(|p| format!("shipped image not found: {}", util::name(p))).collect();
+    inventory.incomplete.extend(missing);
+    if let Some(v) = args.variant.as_ref().filter(|v| !v.is_empty()) {
+        inventory.variant = Some(v.clone());
+    }
+    identify_image(&mut inventory, &build, args.build_id.as_deref());
+    let problems = if args.strict { scan::strict_problems(&inventory) } else { Vec::new() };
+    let document = spdx3::document(&inventory, &build, false);
+    std::fs::create_dir_all(&output).map_err(|e| Error::io(&output, e))?;
+    let target = output.join("firmware.spdx.json");
+    write(&target, &spdx3::dumps(&document))?;
+    let report = if args.cve_wanted() {
+        let lookups = inventory
+            .components
+            .iter()
+            .flat_map(|c| c.cpe.iter().chain(c.more_cpes.iter()))
+            .filter_map(|c| vulns::cpe_parts(c))
+            .map(|(v, p, _)| (v, p))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if !quiet
+            && !args.cve_offline
+            && lookups > 20
+            && std::env::var("NVD_API_KEY").map_or(true, |k| k.trim().is_empty())
+            && !args.cve_source.iter().all(|s| s == "osv")
+        {
+            eprintln!(
+                "flashwarden: note: {lookups} CPE products to look up in the NVD; without NVD_API_KEY the NVD allows one request every 6 seconds, so this can take {} minutes or more (answers are cached for {} hours)",
+                lookups / 10 + 1,
+                vulns::MAX_AGE_HOURS
+            );
+        }
+        Some(vulns::check(&inventory, &config.vex, &args.vuln_options())?)
+    } else {
+        None
+    };
+    if args.cyclonedx || report.is_some() {
+        write(&output.join("firmware.cdx.json"), &cyclonedx::dumps(&cyclonedx::document(&inventory, &build)))?;
+    }
+    if let Some(r) = &report {
+        write(&output.join("firmware.vex.cdx.json"), &cyclonedx::dumps(&vulns::vex_cyclonedx(r, &inventory, &build)))?;
+        write(&output.join("firmware.openvex.json"), &(util::dumps(&vulns::openvex(r, &inventory, &build), 2, false) + "\n"))?;
+    } else if !config.vex.is_empty() && !quiet {
+        eprintln!("flashwarden: note: flashwarden.yaml has vex entries; they are used with --cve");
+    }
+    let summary_text = summary_with(&inventory, &problems, report.as_ref());
+    write(&output.join("summary.md"), &summary_text)?;
+    write(&output.join("evidence.json"), &util::dumps(&evidence(&inventory), 1, true))?;
+    let code = if !problems.is_empty() {
+        3
+    } else if !inventory.incomplete.is_empty() {
+        2
+    } else {
+        0
+    };
+    let mut record = scan_record(&inventory, &problems, code);
+    if let Some(r) = &report {
+        record["vulnerabilities"] = vulns::record(r);
+    }
+    write(&output.join("scan.json"), &util::dumps(&record, 1, true))?;
+    if !quiet {
+        println!("{summary_text}");
+        println!("Wrote {} (share) and {} (the packages, by recipe)", target.display(), output.join("evidence.json").display());
+        if args.cyclonedx || report.is_some() {
+            println!("Wrote {} (CycloneDX 1.6)", output.join("firmware.cdx.json").display());
+        }
+        if report.is_some() {
+            println!("Wrote {} and {} (VEX)", output.join("firmware.vex.cdx.json").display(), output.join("firmware.openvex.json").display());
+        }
+        for hint in &inventory.hints {
+            eprintln!("flashwarden: note: {hint}");
+        }
+    }
+    if !problems.is_empty() {
+        eprintln!("flashwarden: strict check failed for {}:", output.display());
+        for problem in &problems {
+            eprintln!("  - {problem}");
+        }
+    }
+    Ok(ScanRecord { output, code, inventory, problems, vulnerabilities: report })
+}
+
+/// A Linux image's build ID: --build-id, else the SHA-256 of the first
+/// image file the build wrote (0.7.0).
+fn identify_image(inventory: &mut Inventory, build: &Build, given: Option<&str>) {
+    if let Some(g) = given.filter(|g| !g.is_empty()) {
+        inventory.build_id = Some(g.to_string());
+        inventory.build_id_from = Some("--build-id".into());
+    } else if let Some(first) = build.outputs.iter().chain(inventory.images.iter()).find(|p| p.is_file()) {
+        inventory.build_id = Some(format!("sha256:{}", util::sha256_file(first).unwrap_or_default()));
+        inventory.build_id_from = Some(format!("SHA-256 of {}", util::name(first)));
+    }
+}
+
 fn write(path: &Path, text: &str) -> Result<()> {
     std::fs::write(path, text).map_err(|e| Error::io(path, e))
 }
@@ -377,6 +601,9 @@ pub fn summary(inventory: &Inventory, strict: &[String]) -> String {
 
 /// summary.md with the vulnerability check's section, when it ran (0.6.0).
 pub fn summary_with(inventory: &Inventory, strict: &[String], vulnerabilities: Option<&vulns::Report>) -> String {
+    if inventory.system.is_some() {
+        return linux_summary(inventory, strict, vulnerabilities);
+    }
     let mut rows = vec![
         "| Component | Version | Type | Evidence | Files | Bytes linked | Licence | Licence from |".to_string(),
         "| --- | --- | --- | --- | --- | --- | --- | --- |".to_string(),
@@ -563,9 +790,96 @@ pub fn summary_with(inventory: &Inventory, strict: &[String], vulnerabilities: O
     parts.join("\n") + "\n"
 }
 
-/// evidence.json: every file of every component, with its hash and class.
+/// Up to `n` names, and how many more.
+fn some_of(names: &[String], n: usize) -> String {
+    let mut text = names.iter().take(n).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > n {
+        text += &format!(" and {} more", names.len() - n);
+    }
+    text
+}
+
+/// summary.md for a Linux image (0.7.0).
+fn linux_summary(inventory: &Inventory, strict: &[String], vulnerabilities: Option<&vulns::Report>) -> String {
+    let system = inventory.system.as_deref().unwrap_or("Linux");
+    let mut parts = vec![format!("# SBOM summary: {}", inventory.product), String::new()];
+    parts.push(format!("- Linux image built with {system}; target processor: {}", inventory.target_arch.as_deref().unwrap_or("unknown")));
+    for (what, file) in &inventory.inputs {
+        parts.push(format!("- Read: {what} ({file})"));
+    }
+    parts.push(format!("- Variant: {}", inventory.variant.as_deref().unwrap_or("not set")));
+    parts.push(format!(
+        "- Build ID: {}{}",
+        inventory.build_id.as_deref().unwrap_or("none"),
+        if inventory.build_id.is_some() { format!(" (from {})", inventory.build_id_from.as_deref().unwrap_or("None")) } else { String::new() }
+    ));
+    for (key, label, value) in [("supplier", "Supplier", Some(inventory.supplier.clone())), ("contact", "Contact", inventory.contact.clone())] {
+        match (inventory.settings_from.get(key).filter(|w| !w.is_empty()), value.filter(|v| !v.is_empty() && v != "NOASSERTION")) {
+            (Some(place), Some(v)) => parts.push(format!("- {label}: {v} (from {place})")),
+            _ => parts.push(format!("- {label}: not set")),
+        }
+    }
+    let with_cpe = inventory.components.iter().filter(|c| c.cpe.is_some()).count();
+    // Yocto groups an image's packages by recipe; Buildroot's packages are the components
+    let grouped = inventory.components.iter().any(|c| !c.packages.is_empty());
+    parts.extend([
+        String::new(),
+        format!("{} component(s) in the image, {with_cpe} with a CPE to look up known vulnerabilities by.", inventory.components.len()),
+        String::new(),
+        if grouped { "| Component | Version | Packages in the image | Licence | CPE |" } else { "| Component | Version | Licence | CPE |" }.into(),
+        if grouped { "| --- | --- | --- | --- | --- |" } else { "| --- | --- | --- | --- |" }.into(),
+    ]);
+    for c in &inventory.components {
+        let names: Vec<String> = c.packages.iter().map(|p| p.name.clone()).collect();
+        let cpes: Vec<String> =
+            c.cpe.iter().chain(c.more_cpes.iter()).filter_map(|x| vulns::cpe_parts(x)).map(|(v, p, _)| if v == "*" { p } else { format!("{v}:{p}") }).collect();
+        let packages = if grouped { format!(" {} |", some_of(&names, 3)) } else { String::new() };
+        parts.push(format!(
+            "| {} | {} |{packages} {} | {} |",
+            c.name,
+            c.version.as_deref().unwrap_or("unknown"),
+            c.shown_license().replace('|', "/"),
+            if cpes.is_empty() { "none".to_string() } else { cpes.join(", ") }
+        ));
+    }
+    let by_hand: Vec<_> = inventory.components.iter().filter(|c| c.cve_check() == Some("by hand")).collect();
+    if !by_hand.is_empty() {
+        parts.extend([
+            String::new(),
+            "## Check by hand for known vulnerabilities".into(),
+            String::new(),
+            "These have no version, so a vulnerability (CVE) database cannot be matched to them:".into(),
+            String::new(),
+        ]);
+        parts.extend(by_hand.iter().map(|c| format!("- {}: {}", c.name, c.cve_hint())));
+    }
+    if let Some(r) = vulnerabilities {
+        parts.extend(vulns::summary_lines(r));
+    }
+    for (title, items) in [("Strict check failed", strict), ("Scan incomplete", &inventory.incomplete[..]), ("Warnings", &inventory.warnings[..])] {
+        if !items.is_empty() {
+            parts.extend([String::new(), format!("## {title}"), String::new()]);
+            parts.extend(items.iter().map(|x| format!("- {x}")));
+        }
+    }
+    parts.join("\n") + "\n"
+}
+
+/// evidence.json: every file of every component, with its hash and class;
+/// for a Linux image, every package in it, by recipe (0.7.0).
 pub fn evidence(inventory: &Inventory) -> Value {
     let mut rows = Vec::new();
+    if inventory.system.is_some() {
+        for c in &inventory.components {
+            for p in &c.packages {
+                rows.push(json!({
+                    "component": c.name, "version": c.version, "package": p.name, "package_version": p.version,
+                    "license": p.license, "deployed_files": p.files, "layer": c.layer, "cpe": c.cpe,
+                }));
+            }
+        }
+        return Value::Array(rows);
+    }
     for c in &inventory.components {
         let mut files: Vec<_> = c.files.values().collect();
         files.sort_by(|a, b| a.name.cmp(&b.name));
@@ -617,6 +931,12 @@ pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Val
             if let Some(m) = &c.supplier_sbom {
                 row["supplier_sbom"] = json!({"sbom": m.sbom, "name": m.name, "version": m.version});
             }
+            // Linux images (0.7.0)
+            if inventory.system.is_some() {
+                row["cpe"] = json!(c.cpe.iter().chain(c.more_cpes.iter()).collect::<Vec<_>>());
+                row["layer"] = json!(c.layer);
+                row["packages"] = json!(c.packages.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+            }
             row
         })
         .collect();
@@ -646,6 +966,11 @@ pub fn scan_record(inventory: &Inventory, problems: &[String], code: i32) -> Val
     });
     if !libraries.is_empty() {
         record["libraries"] = Value::Array(libraries);
+    }
+    if let Some(system) = &inventory.system {
+        record["system"] = json!(system);
+        record["target_arch"] = json!(inventory.target_arch);
+        record["inputs"] = Value::Array(inventory.inputs.iter().map(|(w, f)| json!({"what": w, "file": f})).collect());
     }
     if !inventory.supplier_sboms.is_empty() {
         record["supplier_sboms"] = Value::Array(

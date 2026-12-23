@@ -498,6 +498,33 @@ impl CpeRange {
         self.target_hw.as_deref().is_none_or(|hw| ARM32.contains(&hw) || hw.starts_with("cortex-m") || hw.starts_with("cortex_m"))
     }
 
+    /// Whether the criterion can apply to the target: for firmware (arch
+    /// None) as `fits_target`; for a Linux image, a target_hw of the same
+    /// processor family, or any when the family is not known (0.7.0).
+    pub fn fits(&self, arch: Option<&str>) -> bool {
+        let Some(arch) = arch else { return self.fits_target() };
+        let Some(hw) = self.target_hw.as_deref() else { return true };
+        let family = |name: &str| -> Option<&'static str> {
+            Some(match name {
+                "arm64" | "aarch64" | "armv8" | "armv8-a" => "aarch64",
+                "arm" | "arm32" | "aarch32" | "armv6" | "armv7" | "armv7-a" | "armhf" | "armel" => "arm",
+                "x64" | "x86_64" | "x86-64" | "amd64" => "x86_64",
+                "x86" | "i386" | "i486" | "i586" | "i686" | "ia32" => "x86",
+                "riscv64" => "riscv64",
+                "riscv32" => "riscv32",
+                "powerpc" | "ppc" => "powerpc",
+                "powerpc64" | "ppc64" | "ppc64le" | "powerpc64le" => "powerpc64",
+                "mips" | "mipsel" => "mips",
+                "mips64" | "mips64el" => "mips64",
+                _ => return None,
+            })
+        };
+        match (family(hw), family(arch)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+
     /// A bound given as a date (the NVD does that for some GCC records),
     /// which cannot be compared with a version.
     pub fn dated(&self) -> bool {
@@ -576,7 +603,29 @@ fn target(index: usize, comp: &Component) -> Target {
         }
     }
     let commit = comp.upstream_commit.clone().filter(|c| c.len() >= 40);
-    Target { index, version: comp.version.clone().filter(|v| !v.is_empty()), cpe, repo, tag, commit }
+    let version = comp.cve_version.clone().or_else(|| comp.version.clone()).filter(|v| !v.is_empty());
+    Target { index, version, cpe, repo, tag, commit }
+}
+
+/// The lookups for a component: its CPE (and package URL), then each of its
+/// other CPEs (Yocto's CVE_PRODUCT can name several) (0.7.0).
+fn targets_of(index: usize, comp: &Component) -> Vec<Target> {
+    let first = target(index, comp);
+    let mut out = vec![first.clone()];
+    for more in &comp.more_cpes {
+        if let Some((v, p, _)) = cpe_parts(more) {
+            if out.iter().any(|t| t.cpe.as_ref() == Some(&(v.clone(), p.clone()))) {
+                continue;
+            }
+            out.push(Target { cpe: Some((v, p)), repo: None, tag: None, commit: None, ..first.clone() });
+        }
+    }
+    out
+}
+
+/// A CPE vendor of * (Yocto's CVE_PRODUCT without a vendor) matches any vendor.
+fn vendor_fits(wanted: &str, record: &str) -> bool {
+    wanted == "*" || wanted == record
 }
 
 /// How one lookup went, for summary.md and scan.json.
@@ -640,6 +689,8 @@ pub struct Report {
     pub not_checked: Vec<(String, String)>,
     pub warnings: Vec<String>,
     pub online: bool,
+    /// Linux images: Yocto or Buildroot, whose records about patches count too (0.7.0).
+    pub system: Option<String>,
 }
 
 impl Report {
@@ -943,12 +994,20 @@ fn evaluate(inventory: &Inventory, comp: &Component, adv: &Advisory, found: &Fou
             format!("{} is compiled but none of it is linked into the image (linker map)", comp.name),
         );
     }
-    let mut detail = format!(
-        "{} {} is in the affected range{}; no file-level information narrows it down",
-        comp.name,
-        comp.version.as_deref().unwrap_or(""),
-        range.map(|r| format!(" ({r})")).unwrap_or_default()
-    );
+    let mut detail = match &inventory.system {
+        Some(system) => format!(
+            "{} {} is in the affected range{}; {system} records no patch or status for it",
+            comp.name,
+            comp.cve_version.as_deref().or(comp.version.as_deref()).unwrap_or(""),
+            range.map(|r| format!(" ({r})")).unwrap_or_default()
+        ),
+        None => format!(
+            "{} {} is in the affected range{}; no file-level information narrows it down",
+            comp.name,
+            comp.version.as_deref().unwrap_or(""),
+            range.map(|r| format!(" ({r})")).unwrap_or_default()
+        ),
+    };
     if let Some(m) = &comp.modified {
         detail += &format!("; it is a modified copy ({} file(s) changed), so check whether the changes touch the vulnerable code", m.files.len());
     }
@@ -1166,7 +1225,9 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
         report.lookups.push(Lookup { source: "file".into(), query: util::name(p), how: "file".into(), records: read.len(), ok: true });
         data.extend(read);
     }
-    let targets: Vec<Target> = inventory.components.iter().enumerate().filter(|(_, c)| c.cve_check().is_some()).map(|(i, c)| target(i, c)).collect();
+    report.system = inventory.system.clone();
+    let arch = inventory.target_arch.as_deref();
+    let targets: Vec<Target> = inventory.components.iter().enumerate().filter(|(_, c)| c.cve_check().is_some()).flat_map(|(i, c)| targets_of(i, c)).collect();
     let nvd_base = std::env::var("FLASHWARDEN_NVD_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| NVD_URL.into());
     let osv_base = std::env::var("FLASHWARDEN_OSV_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| OSV_URL.into());
     let cache = cache_dir();
@@ -1201,7 +1262,9 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
         }
     }
 
-    for t in &targets {
+    // per component, in order: (name, why) when no lookup of it worked
+    let mut skipped: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    for (ti, t) in targets.iter().enumerate() {
         let comp = &inventory.components[t.index];
         let mut found: Vec<Advisory> = Vec::new();
         let mut looked = false;
@@ -1211,10 +1274,10 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             if nvd.get(vp).is_some_and(|a| a.is_some()) || !data.is_empty() {
                 looked = true;
             } else if let Some(None) = nvd.get(vp) {
-                failed.insert(t.index, "the NVD lookup failed".into());
+                failed.insert(ti, "the NVD lookup failed".into());
             }
             for adv in pool {
-                if adv.cpe.iter().any(|r| r.vendor == vp.0 && r.product == vp.1 && r.fits_target()) {
+                if adv.cpe.iter().any(|r| vendor_fits(&vp.0, &r.vendor) && r.product == vp.1 && r.fits(arch)) {
                     found.push(adv.clone());
                 }
             }
@@ -1265,14 +1328,14 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                     match results {
                         Some(r) => {
                             looked = true;
-                            failed.remove(&t.index);
+                            failed.remove(&ti);
                             found.extend(r.iter().filter_map(|v| from_osv(v, "OSV")).map(|mut a| {
                                 a.matched_by_source = true;
                                 a
                             }));
                         }
                         None if !looked => {
-                            failed.insert(t.index, "the OSV lookup failed".into());
+                            failed.insert(ti, "the OSV lookup failed".into());
                         }
                         None => {}
                     }
@@ -1285,11 +1348,11 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             } else {
                 "no CPE or package URL to look it up by"
             };
-            report.not_checked.push((comp.name.clone(), why.into()));
+            skipped.entry(t.index).or_insert((comp.name.clone(), why.into()));
             continue;
         }
         if !looked {
-            let why = failed.get(&t.index).cloned().unwrap_or_else(|| {
+            let why = failed.get(&ti).cloned().unwrap_or_else(|| {
                 if t.cpe.is_none() && t.version.is_none() {
                     "no version, and no CPE to find all of its known vulnerabilities by; check it by hand".into()
                 } else if t.cpe.is_none() && !options.uses("osv") {
@@ -1300,18 +1363,22 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                     "not looked up".into()
                 }
             });
-            report.not_checked.push((comp.name.clone(), why));
+            skipped.entry(t.index).or_insert((comp.name.clone(), why));
             continue;
         }
-        report.checked.push(comp.name.clone());
-        by_target.insert(t.index, found);
+        if !report.checked.contains(&comp.name) {
+            report.checked.push(comp.name.clone());
+        }
+        by_target.insert(ti, found);
     }
+    let looked_up: BTreeSet<usize> = by_target.keys().map(|&ti| targets[ti].index).collect();
+    report.not_checked.extend(skipped.into_iter().filter(|(i, _)| !looked_up.contains(i)).map(|(_, v)| v));
 
     // Match versions and evaluate.
-    for t in &targets {
-        let Some(found) = by_target.get(&t.index) else { continue };
+    let mut seen: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    for (ti, t) in targets.iter().enumerate() {
+        let Some(found) = by_target.get(&ti) else { continue };
         let comp = &inventory.components[t.index];
-        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         for adv in found {
             let mut range_text: Option<String> = None;
             let mut fixed: Option<String> = None;
@@ -1321,7 +1388,7 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             } else {
                 let mut hit = false;
                 if let Some(vp) = &t.cpe {
-                    let ranges: Vec<&CpeRange> = adv.cpe.iter().filter(|r| r.vendor == vp.0 && r.product == vp.1 && r.fits_target()).collect();
+                    let ranges: Vec<&CpeRange> = adv.cpe.iter().filter(|r| vendor_fits(&vp.0, &r.vendor) && r.product == vp.1 && r.fits(arch)).collect();
                     // a range that compares wins over one given as a date
                     for r in ranges.iter().filter(|r| !r.dated()) {
                         let covers = match &t.version {
@@ -1363,7 +1430,7 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             if !matched {
                 continue;
             }
-            if let Some(&at) = seen.get(&adv.id) {
+            if let Some(&at) = seen.get(&(t.index, adv.id.clone())) {
                 // the same vulnerability from another source: merge
                 let s = &mut report.statements[at];
                 if !s.sources.contains(&adv.source) {
@@ -1392,7 +1459,7 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             }
             let found = Found { version_known: t.version.is_some(), range: range_text.as_deref(), dated };
             let (status, justification, detail) = evaluate(inventory, comp, adv, &found);
-            seen.insert(adv.id.clone(), report.statements.len());
+            seen.insert((t.index, adv.id.clone()), report.statements.len());
             report.statements.push(Statement {
                 id: adv.id.clone(),
                 aliases: adv.aliases.clone(),
@@ -1415,6 +1482,7 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
         }
     }
 
+    apply_build_statuses(inventory, &looked_up, &mut report);
     apply_rules(inventory, rules, &mut report);
     let order = |s: &str| match s {
         "affected" => 0,
@@ -1431,6 +1499,81 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
         ))
     });
     Ok(report)
+}
+
+fn cvss_of(score: Option<f64>, vector: Option<&str>) -> Option<Cvss> {
+    if score.is_none() && vector.is_none() {
+        return None;
+    }
+    let method = match vector {
+        Some(v) if v.starts_with("CVSS:4") => "CVSSv4",
+        Some(v) if v.starts_with("CVSS:3.1") => "CVSSv31",
+        Some(v) if v.starts_with("CVSS:3") => "CVSSv3",
+        Some(_) => "CVSSv2",
+        None => "CVSSv31",
+    };
+    Some(Cvss { method: method.into(), vector: vector.map(String::from), score, severity: None })
+}
+
+/// Apply what the build system records (Yocto's patches and CVE_STATUS,
+/// Buildroot's IGNORE_CVES) to the statements of each component (0.7.0).
+/// A patched or ignored vulnerability the lookups found takes the build's
+/// status; one they did not find is stated too when it is a recipe's own
+/// decision (a patch, CVE_STATUS, IGNORE_CVES), not a plain version
+/// comparison. One Yocto's cve-check reports unpatched is affected when the
+/// component could not be looked up here, and to check when the records
+/// compared here do not put its version in range.
+fn apply_build_statuses(inventory: &Inventory, looked_up: &BTreeSet<usize>, report: &mut Report) {
+    for (index, comp) in inventory.components.iter().enumerate() {
+        for b in &comp.build_statuses {
+            let hits: Vec<usize> = report
+                .statements
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.component == index && (s.id.eq_ignore_ascii_case(&b.id) || s.aliases.iter().any(|a| a.eq_ignore_ascii_case(&b.id))))
+                .map(|(n, _)| n)
+                .collect();
+            if !hits.is_empty() {
+                for n in hits {
+                    let s = &mut report.statements[n];
+                    if b.status == "affected" {
+                        if !s.sources.contains(&b.by) {
+                            s.sources.push(b.by.clone());
+                        }
+                        continue;
+                    }
+                    s.status = b.status.clone();
+                    s.justification = b.justification.clone();
+                    s.detail = b.reason.clone();
+                    s.by = b.by.clone();
+                }
+                continue;
+            }
+            let version = comp.cve_version.as_deref().or(comp.version.as_deref()).unwrap_or("");
+            let (status, detail) = match b.status.as_str() {
+                "affected" if looked_up.contains(&index) => (
+                    "under_investigation",
+                    format!("{}; the records compared here do not put {} {version} in its affected range, so check the advisory", b.reason, comp.name),
+                ),
+                "affected" => ("affected", format!("{}; {} was not looked up here", b.reason, comp.name)),
+                _ if b.reason.contains("(fixed-version)") => continue,
+                other => (other, b.reason.clone()),
+            };
+            report.statements.push(Statement {
+                id: b.id.clone(),
+                component: index,
+                component_name: comp.name.clone(),
+                status: status.into(),
+                justification: if status == "not_affected" { b.justification.clone() } else { None },
+                detail,
+                by: b.by.clone(),
+                cvss: cvss_of(b.score, b.vector.as_deref()),
+                description: b.description.clone(),
+                sources: vec![b.by.clone()],
+                ..Default::default()
+            });
+        }
+    }
 }
 
 /// Apply flashwarden.yaml's vex entries.
@@ -1651,7 +1794,14 @@ pub fn openvex(report: &Report, inventory: &Inventory, build: &Build) -> Value {
         });
         match s.status.as_str() {
             "not_affected" => {
-                st["justification"] = json!(s.justification.clone().unwrap_or_else(|| "vulnerable_code_not_present".into()));
+                // Yocto and Buildroot can say a vulnerability does not apply
+                // without a reason VEX has a justification for (disputed,
+                // upstream-wontfix): the impact statement says why (0.7.0).
+                match (&s.justification, s.by.as_str()) {
+                    (Some(j), _) => st["justification"] = json!(j),
+                    (None, "Yocto" | "Buildroot") => {}
+                    (None, _) => st["justification"] = json!("vulnerable_code_not_present"),
+                }
                 st["impact_statement"] = json!(s.detail);
             }
             "affected" => {
@@ -1690,8 +1840,12 @@ pub fn summary_lines(report: &Report) -> Vec<String> {
         report.count("not_affected"),
         report.count("fixed")
     );
+    let from = match &report.system {
+        Some(system) => format!("the records' version ranges, from what {system} records about patches and vulnerabilities that do not apply, or from flashwarden.yaml's vex entries"),
+        None => "the build evidence (the linker map) or from flashwarden.yaml's vex entries".into(),
+    };
     lines.push(format!(
-        "{} component(s) looked up{}: {}. Status comes from the build evidence (the linker map) or from flashwarden.yaml's vex entries; firmware.vex.cdx.json and firmware.openvex.json hold the same statements as VEX.",
+        "{} component(s) looked up{}: {}. Status comes from {from}; firmware.vex.cdx.json and firmware.openvex.json hold the same statements as VEX.",
         report.checked.len(),
         if report.online { "" } else { " offline" },
         counts
@@ -1713,7 +1867,7 @@ pub fn summary_lines(report: &Report) -> Vec<String> {
                 Some(score) => format!("{} {score:.1}", s.severity()),
                 None => s.severity(),
             };
-            let by = if s.by == "flashwarden.yaml" { " (flashwarden.yaml)" } else { "" };
+            let by = if s.by == "flashwarden" { String::new() } else { format!(" ({})", s.by) };
             lines.push(format!(
                 "| {} | {} | {severity} | {}{by} | {} | {} |",
                 s.id,
