@@ -32,6 +32,14 @@ pub struct ScanOptions {
     pub yocto_image: Option<String>,
     /// With yocto: the cve-check or vex class's JSON for the image, if not found.
     pub yocto_cve: Option<PathBuf>,
+    /// With yocto: the image's SPDX 3 document, if not found (0.7.1).
+    pub yocto_spdx: Option<PathBuf>,
+    /// With yocto: read no SPDX document (0.7.1).
+    pub no_yocto_spdx: bool,
+    /// Linux images: the files the kernel was compiled from, one per line (0.7.1).
+    pub kernel_sources: Option<PathBuf>,
+    /// Linux images: a clone of the kernel CNA's vulns repository (0.7.1).
+    pub kernel_vulns: Option<PathBuf>,
     /// A Buildroot output folder (O=), or a Buildroot tree built in place (0.7.0).
     pub buildroot: Option<PathBuf>,
     /// With buildroot: `make show-info`'s JSON, if not show-info.json in the output folder.
@@ -99,7 +107,7 @@ impl ScanOptions {
     }
 
     fn vuln_options(&self) -> vulns::Options {
-        vulns::Options { online: !self.cve_offline, sources: self.cve_source.clone(), data: self.cve_data.clone() }
+        vulns::Options { online: !self.cve_offline, sources: self.cve_source.clone(), data: self.cve_data.clone(), kernel_vulns: self.kernel_vulns.clone() }
     }
 }
 
@@ -130,8 +138,14 @@ pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
     if let Some(bad) = args.cve_source.iter().find(|s| !vulns::SOURCES.contains(&s.as_str())) {
         return Err(Error::msg(format!("unknown vulnerability source '{bad}' (known: {})", vulns::SOURCES.join(", "))));
     }
-    if args.yocto.is_none() && (args.yocto_image.is_some() || args.yocto_cve.is_some()) {
-        return Err(Error::msg("--yocto-image and --yocto-cve: only with --yocto"));
+    if args.yocto.is_none() && (args.yocto_image.is_some() || args.yocto_cve.is_some() || args.yocto_spdx.is_some() || args.no_yocto_spdx) {
+        return Err(Error::msg("--yocto-image, --yocto-cve, --yocto-spdx and --no-yocto-spdx: only with --yocto"));
+    }
+    if args.yocto.is_none() && args.buildroot.is_none() && (args.kernel_sources.is_some() || args.kernel_vulns.is_some()) {
+        return Err(Error::msg("--kernel-sources and --kernel-vulns: only with --yocto or --buildroot"));
+    }
+    if args.yocto_spdx.is_some() && args.no_yocto_spdx {
+        return Err(Error::msg("--yocto-spdx and --no-yocto-spdx: give one or the other"));
     }
     if args.buildroot.is_none() && args.show_info.is_some() {
         return Err(Error::msg("--show-info: only with --buildroot"));
@@ -420,10 +434,26 @@ fn run_linux(args: &ScanOptions, _path_map: &[(String, String)], quiet: bool) ->
     }
     let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
     let image = match (&args.yocto, &args.buildroot) {
-        (Some(p), _) => linux::read_yocto(p, args.yocto_image.as_deref(), args.yocto_cve.as_deref())?,
+        (Some(p), _) => linux::read_yocto_with(
+            p,
+            &linux::YoctoOptions {
+                image: args.yocto_image.clone(),
+                cve_json: args.yocto_cve.clone(),
+                spdx: args.yocto_spdx.clone(),
+                no_spdx: args.no_yocto_spdx,
+            },
+        )?,
         (_, Some(p)) => linux::read_buildroot(p, args.show_info.as_deref())?,
         _ => return Err(Error::msg("give --yocto or --buildroot")),
     };
+    let mut image = image;
+    if let Some(list) = &args.kernel_sources {
+        let given = crate::kernel::from_list(&util::resolve(list))?;
+        image.inputs.retain(|(what, _)| what != "kernel compiled sources");
+        image.hints.retain(|h| !h.contains("--kernel-sources"));
+        image.inputs.push(("kernel compiled sources".into(), given.path.clone()));
+        image.kernel_sources = Some(given);
+    }
     let build = image.build.clone();
     let (settings_path, settings_notes) = project_settings(args.settings.as_deref(), &build.project_dir);
     let cli = CliValues { supplier: args.supplier.clone(), contact: args.contact.clone(), license: args.license.clone() };
@@ -488,6 +518,7 @@ fn run_linux(args: &ScanOptions, _path_map: &[(String, String)], quiet: bool) ->
         system: Some(image.system.clone()),
         target_arch: Some(image.arch.clone()),
         inputs: image.inputs.clone(),
+        kernel_sources: image.kernel_sources.clone(),
         ..Default::default()
     };
     inventory.warnings.extend(settings_notes);
@@ -524,7 +555,13 @@ fn run_linux(args: &ScanOptions, _path_map: &[(String, String)], quiet: bool) ->
                 vulns::MAX_AGE_HOURS
             );
         }
-        Some(vulns::check(&inventory, &config.vex, &args.vuln_options())?)
+        let r = vulns::check(&inventory, &config.vex, &args.vuln_options())?;
+        if !quiet {
+            for h in &r.hints {
+                eprintln!("flashwarden: note: {h}");
+            }
+        }
+        Some(r)
     } else {
         None
     };

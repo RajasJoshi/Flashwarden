@@ -417,3 +417,297 @@ fn buildroot_legal_info_and_errors() {
     assert_eq!(code, 0);
     assert!(components(&out).contains(&"libtirpc".to_string()));
 }
+
+// --- 0.7.1: Yocto's SPDX 3 and sbom-cve-check, the kernel's compiled sources, Rust crates
+
+fn spdx_pkg(id: &str, name: &str, extra: Value) -> Value {
+    let mut p = json!({"type": "software_Package", "spdxId": id, "name": name});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+/// Yocto 6.0's image SPDX document, as sbom-cve-check enriches it.
+fn yocto_image_spdx() -> Value {
+    json!({"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [
+        {"type": "Organization", "spdxId": "urn:oe", "name": "OpenEmbedded"},
+        spdx_pkg("urn:busybox", "busybox", json!({"software_packageVersion": "1.36.1", "suppliedBy": "urn:oe",
+            "software_packageUrl": "pkg:yocto/core/busybox@1.36.1",
+            "software_downloadLocation": "https://busybox.net/downloads/busybox-1.36.1.tar.bz2",
+            "externalIdentifier": [{"type": "ExternalIdentifier", "externalIdentifierType": "cpe23", "identifier": "cpe:2.3:a:busybox:busybox:1.36.1:*:*:*:*:*:*:*"}]})),
+        spdx_pkg("urn:base-files", "base-files", json!({"externalIdentifier": [
+            {"type": "ExternalIdentifier", "externalIdentifierType": "cpe23", "identifier": "cpe:2.3:a:openembedded:base-files:3.0.14:*:*:*:*:*:*:*"}]})),
+        spdx_pkg("urn:rg", "ripgrep", json!({"software_packageVersion": "14.1.0"})),
+        {"type": "build_Build", "spdxId": "urn:rg-fetch", "name": "recipe-ripgrep:do_fetch"},
+        {"type": "software_File", "spdxId": "urn:memchr", "name": "memchr-2.7.4.crate", "software_packageUrl": "pkg:cargo/memchr@2.7.4"},
+        {"type": "software_File", "spdxId": "urn:smallvec", "name": "smallvec-1.13.2.crate", "software_downloadLocation": "crate://crates.io/smallvec/1.13.2"},
+        {"type": "Relationship", "spdxId": "urn:r1", "from": "urn:rg-fetch", "relationshipType": "hasInput", "to": ["urn:memchr", "urn:smallvec"]},
+        {"type": "security_Vulnerability", "spdxId": "urn:v1", "name": "CVE-2023-42363",
+            "externalIdentifier": [{"type": "ExternalIdentifier", "externalIdentifierType": "cve", "identifier": "CVE-2023-42363"}]},
+        {"type": "security_VexNotAffectedVulnAssessmentRelationship", "spdxId": "urn:x1", "from": "urn:v1", "relationshipType": "doesNotAffect",
+            "to": ["urn:busybox"], "security_justificationType": "vulnerableCodeNotPresent", "security_impactStatement": "awk is not built"}
+    ]})
+}
+
+fn kernel_recipe_spdx(files: &[&str]) -> Value {
+    let mut g = vec![spdx_pkg("urn:k", "linux-yocto", json!({"software_packageVersion": "6.6.52+git"}))];
+    for (i, f) in files.iter().enumerate() {
+        g.push(json!({"type": "software_File", "spdxId": format!("urn:f{i}"), "name": format!("linux-6.6.52/{f}"), "software_primaryPurpose": "source"}));
+    }
+    json!({"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": g})
+}
+
+/// A kernel CNA record (CVE JSON 5) as the vulns repository holds it.
+fn cna_record(id: &str, files: &[&str]) -> Value {
+    json!({"dataType": "CVE_RECORD", "dataVersion": "5.1", "cveMetadata": {"cveId": id, "assignerShortName": "Linux"},
+    "containers": {"cna": {"affected": [
+        {"vendor": "Linux", "product": "Linux", "programFiles": files, "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git", "versions": []}
+    ]}}})
+}
+
+fn kernel_vulns(t: &T, records: &[(&str, &[&str])]) -> PathBuf {
+    let dir = t.p("vulns");
+    for (id, files) in records {
+        let year = &id[4..8];
+        write(dir.join(format!("cve/published/{year}/{id}.json")), &cna_record(id, files).to_string());
+        write(dir.join(format!("cve/published/{year}/{id}.sha1")), "abc");
+    }
+    dir
+}
+
+fn rust_osv(t: &T) -> PathBuf {
+    write(
+        t.p("osv.json"),
+        &json!([
+            {"id": "RUSTSEC-2025-0001", "aliases": ["CVE-2025-1111"], "summary": "memchr: out-of-bounds read", "modified": "2025-01-01T00:00:00Z",
+             "affected": [{"package": {"ecosystem": "crates.io", "name": "memchr"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "2.0.0"}, {"fixed": "2.7.5"}]}]}]},
+            {"id": "RUSTSEC-2025-0002", "summary": "smallvec: old bug", "modified": "2025-01-01T00:00:00Z",
+             "affected": [{"package": {"ecosystem": "crates.io", "name": "smallvec"}, "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.0"}]}]}]}
+        ])
+        .to_string(),
+    )
+}
+
+fn inputs(out: &Path) -> Vec<String> {
+    scan_json(out)["inputs"].as_array().unwrap().iter().map(|i| s(&i["what"]).to_string()).collect()
+}
+
+#[test]
+fn yocto_spdx_sbom_cve_check_kernel_and_crates() {
+    let t = T::new();
+    t.changed_since_reference();
+    let top = yocto(&t, false);
+    let lic = top.join("tmp/deploy/licenses/core-image-minimal-qemuarm64.rootfs-20261223090000/license.manifest");
+    write(&lic, &format!("{LICENSE_MANIFEST}\nPACKAGE NAME: ripgrep\nPACKAGE VERSION: 14.1.0\nRECIPE NAME: ripgrep\nLICENSE: MIT | Unlicense\n"));
+    let images = top.join("tmp/deploy/images/qemuarm64");
+    write(images.join("core-image-minimal-qemuarm64.rootfs.sbom-cve-check.yocto.json"), &cve_check_json().to_string());
+    write(images.join("core-image-minimal-qemuarm64.rootfs.sbom-cve-check.spdx.json"), &yocto_image_spdx().to_string());
+    write(
+        top.join("tmp/deploy/spdx/3.0.1/qemuarm64/recipes/recipe-linux-yocto.spdx.json"),
+        &kernel_recipe_spdx(&["drivers/net/tun.c", "net/core/sock.c", "include/linux/skbuff.h"]).to_string(),
+    );
+    let more = nvd(&t, vec![cve("CVE-2024-7777", "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*", json!({"versionEndExcluding": "6.6.70"}))]);
+    std::fs::rename(&more, t.p("nvd-kernel.json")).unwrap();
+    let data = yocto_records(&t);
+    let osv = rust_osv(&t);
+    let vulns = kernel_vulns(&t, &[("CVE-2024-2222", &["net/sctp/socket.c"]), ("CVE-2024-7777", &["drivers/net/tun.c", "drivers/net/tap.c"])]);
+    let out = t.p("out");
+    let mut args: Vec<&std::ffi::OsStr> = vec!["scan".as_ref(), "--yocto".as_ref(), top.as_os_str(), "--cve-offline".as_ref()];
+    let kernel_data = t.p("nvd-kernel.json");
+    for d in [&data, &kernel_data, &osv] {
+        args.push("--cve-data".as_ref());
+        args.push(d.as_os_str());
+    }
+    args.extend(["--kernel-vulns".as_ref(), vulns.as_os_str(), "-o".as_ref(), out.as_os_str()]);
+    let (code, stdout, stderr) = t.run(&args);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let ins = inputs(&out);
+    for want in ["sbom-cve-check JSON", "Yocto SPDX 3", "kernel compiled sources"] {
+        assert!(ins.iter().any(|i| i == want), "{ins:?}");
+    }
+    assert!(components(&out).contains(&"memchr".to_string()) && components(&out).contains(&"smallvec".to_string()));
+    assert_valid_spdx(&out);
+    let pk = packages(&out);
+    assert_eq!(s(&pk["memchr"]["software_packageUrl"]), "pkg:cargo/memchr@2.7.4");
+    assert_eq!(s(&pk["busybox"]["software_packageUrl"]), "pkg:yocto/core/busybox@1.36.1");
+    assert_eq!(s(&pk["busybox"]["software_downloadLocation"]), "https://busybox.net/downloads/busybox-1.36.1.tar.bz2");
+    let deps = relations(&out, "dependsOn");
+    assert!(has(&deps, "ripgrep", "memchr") && has(&deps, "ripgrep", "smallvec"), "{deps:?}");
+    // the JSON's CPEs win over the SPDX's
+    assert_eq!(s(&pk["base-files"].get("externalIdentifier").map(|_| json!("x")).unwrap_or(json!("none"))), "none");
+
+    let record = scan_json(&out);
+    // Yocto's SPDX VEX outranks the JSON's Unpatched
+    let awk = statement(&record, "CVE-2023-42363", "busybox");
+    assert_eq!(
+        (awk["status"].clone(), awk["by"].clone(), awk["justification"].clone()),
+        (json!("not_affected"), json!("Yocto"), json!("vulnerable_code_not_present"))
+    );
+    assert!(s(&awk["detail"]).contains("awk is not built"));
+    assert!(s(&statement(&record, "CVE-2023-42363", "busybox")["detail"]).contains("sbom-cve-check.spdx.json"));
+    // the kernel: not compiled -> not_affected, compiled -> affected with the file named
+    let sctp = statement(&record, "CVE-2024-2222", "linux-yocto");
+    assert_eq!((sctp["status"].clone(), sctp["justification"].clone()), (json!("not_affected"), json!("vulnerable_code_not_present")));
+    assert!(s(&sctp["detail"]).contains("net/sctp/socket.c") && s(&sctp["detail"]).contains("SPDX_INCLUDE_COMPILED_SOURCES"), "{sctp}");
+    let tun = statement(&record, "CVE-2024-7777", "linux-yocto");
+    assert_eq!(tun["status"], "affected");
+    assert!(s(&tun["detail"]).contains("drivers/net/tun.c is compiled into this kernel"), "{tun}");
+    // Yocto's own CVE_STATUS stays as it was
+    assert_eq!(statement(&record, "CVE-2024-3333", "linux-yocto")["status"], "not_affected");
+    // crates: OSV data by ecosystem and name
+    let rust = statement(&record, "CVE-2025-1111", "memchr");
+    assert_eq!(rust["status"], "affected");
+    let ids: Vec<&str> = record["vulnerabilities"]["statements"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert!(!ids.contains(&"RUSTSEC-2025-0002"), "smallvec 1.13.2 is fixed");
+    for file in ["firmware.cdx.json", "firmware.vex.cdx.json"] {
+        let problems = flashwarden::api::validate(&out.join(file));
+        assert!(problems.is_empty(), "{file}: {problems:?}");
+    }
+    let cdx = json(out.join("firmware.cdx.json"));
+    assert!(cdx["components"].as_array().unwrap().iter().any(|c| c["purl"] == "pkg:cargo/smallvec@1.13.2"));
+
+    // --no-yocto-spdx: as 0.7.0, the kernel from its build folder only, no crates
+    let out2 = t.p("out2");
+    let (code, _, stderr) = t.run(&["scan".as_ref(), "--yocto".as_ref(), top.as_os_str(), "--no-yocto-spdx".as_ref(), "-o".as_ref(), out2.as_os_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!components(&out2).contains(&"memchr".to_string()));
+    assert!(!inputs(&out2).iter().any(|i| i == "Yocto SPDX 3" || i == "kernel compiled sources"));
+    assert!(stderr.contains("SPDX_INCLUDE_COMPILED_SOURCES:pn-linux-yocto"), "{stderr}");
+}
+
+#[test]
+fn yocto_spdx_without_cve_json_names_cpes() {
+    let t = T::new();
+    t.changed_since_reference();
+    let top = yocto(&t, false);
+    write(top.join("tmp/deploy/images/qemuarm64/core-image-minimal-qemuarm64.rootfs.spdx.json"), &yocto_image_spdx().to_string());
+    let out = t.p("out");
+    let (code, stdout, stderr) = t.run(&["scan".as_ref(), "--yocto".as_ref(), top.as_os_str(), "-o".as_ref(), out.as_os_str()]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stderr.contains("core/yocto/sbom-cve-check"), "{stderr}");
+    let pk = packages(&out);
+    assert_eq!(s(&pk["base-files"]["externalIdentifier"][0]["identifier"]), "cpe:2.3:a:openembedded:base-files:3.0.14:*:*:*:*:*:*:*");
+    assert!(notes(&out, "base-files").iter().any(|n| n == "CPE product from Yocto's SPDX (openembedded:base-files)"));
+    // still guessed where the SPDX names none
+    assert!(notes(&out, "glibc").iter().any(|n| n.starts_with("CPE product guessed")));
+    // an SPDX 2.2 file found is left out with a warning; given, it is an error
+    write(top.join("tmp/deploy/images/qemuarm64/core-image-minimal-qemuarm64.rootfs.spdx.json"), "{\"spdxVersion\": \"SPDX-2.2\"}");
+    let (code, _, _) = t.run(&["scan".as_ref(), "--yocto".as_ref(), top.as_os_str(), "-o".as_ref(), out.as_os_str()]);
+    assert_eq!(code, 0);
+    assert!(scan_json(&out)["warnings"].as_array().unwrap().iter().any(|w| s(w).contains("SPDX 2.2 output is not read")));
+    let old = top.join("tmp/deploy/images/qemuarm64/core-image-minimal-qemuarm64.rootfs.spdx.json");
+    let (code, _, stderr) =
+        t.run(&["scan".as_ref(), "--yocto".as_ref(), top.as_os_str(), "--yocto-spdx".as_ref(), old.as_os_str(), "-o".as_ref(), out.as_os_str()]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("not an SPDX 3 JSON-LD document"), "{stderr}");
+}
+
+/// Buildroot's kernel build folder (built in place) with kbuild .cmd files.
+fn buildroot_kernel(br: &Path) {
+    let k = br.join("build/linux-6.1.61");
+    write(k.join(".config"), "CONFIG_NET=y\n");
+    write(k.join("Module.symvers"), "");
+    write(
+        k.join("net/core/.sock.o.cmd"),
+        "savedcmd_net/core/sock.o := gcc -Wp,-MMD,net/core/.sock.o.d ...\n\nsource_net/core/sock.o := net/core/sock.c\n\ndeps_net/core/sock.o := \\\n  include/linux/compiler-version.h \\\n    $(wildcard include/config/CC_VERSION_TEXT) \\\n  include/linux/skbuff.h \\\n\nnet/core/sock.o: $(deps_net/core/sock.o)\n\n$(deps_net/core/sock.o):\n",
+    );
+    write(k.join("drivers/net/.tun.o.cmd"), "source_drivers/net/tun.o := drivers/net/tun.c\n\ndeps_drivers/net/tun.o := \\\n  include/linux/if_tun.h \\\n\n");
+}
+
+#[test]
+fn buildroot_kernel_sources_and_crates() {
+    let t = T::new();
+    t.changed_since_reference();
+    let br = buildroot(&t, true);
+    let mut info = show_info();
+    info["ripgrep"] = json!({"type": "target", "name": "ripgrep", "virtual": false, "version": "14.1.0", "licenses": "MIT or Unlicense",
+        "install_target": true, "install_staging": false, "install_images": false, "dependencies": ["host-rustc"]});
+    write(br.join("show-info.json"), &info.to_string());
+    write(
+        br.join("build/ripgrep-14.1.0/Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"memchr\"\nversion = \"2.7.4\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"ripgrep\"\nversion = \"14.1.0\"\n\n[[package]]\nname = \"grep-git\"\nversion = \"0.1.0\"\nsource = \"git+https://example.org/grep#abc\"\n",
+    );
+    buildroot_kernel(&br);
+    let data = nvd(
+        &t,
+        vec![
+            cve("CVE-2024-4444", "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*", json!({"versionEndExcluding": "6.1.70"})),
+            cve("CVE-2024-4445", "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*", json!({"versionEndExcluding": "6.1.70"})),
+            cve("CVE-2024-4446", "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*", json!({"versionEndExcluding": "6.1.70"})),
+        ],
+    );
+    let osv = rust_osv(&t);
+    let vulns = kernel_vulns(&t, &[("CVE-2024-4444", &["drivers/gpu/drm/drm_gem.c"]), ("CVE-2024-4445", &["include/linux/skbuff.h"])]);
+    let out = t.p("out");
+    let run = |extra: &[&std::ffi::OsStr], out: &Path| {
+        let mut args: Vec<&std::ffi::OsStr> = vec!["scan".as_ref(), "--buildroot".as_ref(), br.as_os_str(), "--cve-offline".as_ref()];
+        args.extend(["--cve-data".as_ref(), data.as_os_str(), "--cve-data".as_ref(), osv.as_os_str(), "--kernel-vulns".as_ref(), vulns.as_os_str()]);
+        args.extend(extra);
+        args.extend(["-o".as_ref(), out.as_os_str()]);
+        t.run(&args)
+    };
+    let (code, stdout, stderr) = run(&[], &out);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(inputs(&out).iter().any(|i| i == "kernel compiled sources"));
+    assert!(inputs(&out).iter().any(|i| i == "Cargo.lock of ripgrep"));
+    assert!(has(&relations(&out, "dependsOn"), "ripgrep", "memchr"));
+    assert!(!components(&out).contains(&"grep-git".to_string()));
+    let record = scan_json(&out);
+    assert!(record["warnings"].as_array().unwrap().iter().any(|w| s(w).contains("1 crate(s) from git")));
+    let drm = statement(&record, "CVE-2024-4444", "linux");
+    assert_eq!(drm["status"], "not_affected");
+    assert!(s(&drm["detail"]).contains(".cmd files"), "{drm}");
+    // a header the compiled files include counts as compiled
+    assert_eq!(statement(&record, "CVE-2024-4445", "linux")["status"], "affected");
+    // no record in the vulns clone: left as matched by version, with a warning
+    assert_eq!(statement(&record, "CVE-2024-4446", "linux")["status"], "affected");
+    assert!(
+        record["vulnerabilities"]["warnings"].as_array().unwrap().iter().any(|w| s(w).contains("no file list from the kernel CNA")),
+        "{}",
+        record["vulnerabilities"]
+    );
+    assert_eq!(statement(&record, "CVE-2025-1111", "memchr")["status"], "affected");
+
+    // a list given with --kernel-sources wins
+    let list = write(t.p("compiled.txt"), "# what the kernel compiled\ndrivers/gpu/drm/drm_gem.c\n./net/core/sock.c\n");
+    let out2 = t.p("out2");
+    let (code, _, stderr) = run(&["--kernel-sources".as_ref(), list.as_os_str()], &out2);
+    assert_eq!(code, 0, "{stderr}");
+    let record = scan_json(&out2);
+    let drm = statement(&record, "CVE-2024-4444", "linux");
+    assert_eq!(drm["status"], "affected");
+    assert!(s(&drm["detail"]).contains("--kernel-sources"), "{drm}");
+    assert_eq!(statement(&record, "CVE-2024-4445", "linux")["status"], "not_affected");
+}
+
+#[test]
+fn linux_only_options() {
+    let t = T::new();
+    t.changed_since_reference();
+    let list = write(t.p("k.txt"), "net/core/sock.c\n");
+    let (code, _, stderr) = t.run(&["scan".as_ref(), "--cubeide".as_ref(), t.p("nope").as_os_str(), "--kernel-sources".as_ref(), list.as_os_str()]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--kernel-sources and --kernel-vulns: only with --yocto or --buildroot"), "{stderr}");
+    let br = buildroot(&t, true);
+    let (code, _, stderr) = t.run(&["scan".as_ref(), "--buildroot".as_ref(), br.as_os_str(), "--no-yocto-spdx".as_ref()]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("only with --yocto"), "{stderr}");
+    let empty = write(t.p("empty.txt"), "# nothing\n");
+    let (code, _, stderr) =
+        t.run(&["scan".as_ref(), "--buildroot".as_ref(), br.as_os_str(), "--kernel-sources".as_ref(), empty.as_os_str(), "-o".as_ref(), t.p("o").as_os_str()]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("no file paths in it"), "{stderr}");
+    let (code, _, stderr) = t.run(&[
+        "scan".as_ref(),
+        "--buildroot".as_ref(),
+        br.as_os_str(),
+        "--cve-offline".as_ref(),
+        "--kernel-vulns".as_ref(),
+        t.p("nodir").as_os_str(),
+        "-o".as_ref(),
+        t.p("o").as_os_str(),
+    ]);
+    // no kernel CVE matched (no data), so the folder is never read
+    assert_eq!(code, 0, "{stderr}");
+}

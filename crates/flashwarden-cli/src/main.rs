@@ -25,6 +25,8 @@ struct Cli {
     command: Option<Command>,
 }
 
+// Parsed once at start-up, so the size of the largest variant does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Scan a built project or Linux image and write an SBOM
@@ -63,9 +65,21 @@ struct ScanArgs {
     /// With --yocto: the image, e.g. core-image-minimal (default: the only one, else the newest)
     #[arg(long, value_name = "NAME")]
     yocto_image: Option<String>,
-    /// With --yocto: the JSON of the cve-check or vex class for the image (default: found in deploy/images)
+    /// With --yocto: the JSON of the cve-check, vex or sbom-cve-check class for the image (default: found in deploy/images)
     #[arg(long, value_name = "FILE")]
     yocto_cve: Option<PathBuf>,
+    /// With --yocto: Yocto's SPDX 3 document for the image (default: found in deploy/images)
+    #[arg(long, value_name = "FILE")]
+    yocto_spdx: Option<PathBuf>,
+    /// With --yocto: do not read Yocto's SPDX documents (as 0.7.0)
+    #[arg(long)]
+    no_yocto_spdx: bool,
+    /// With --yocto or --buildroot: the files the kernel was compiled from, one per line (default: from Yocto's SPDX or the kernel build's .cmd files)
+    #[arg(long, value_name = "FILE")]
+    kernel_sources: Option<PathBuf>,
+    /// With --yocto or --buildroot: a clone of the kernel CNA's vulns repository (default: CVE.org, one record per kernel CVE)
+    #[arg(long, value_name = "DIR")]
+    kernel_vulns: Option<PathBuf>,
     /// Buildroot output folder (O=), or a Buildroot tree built in place; needs show-info.json (make show-info > show-info.json) or legal-info
     #[arg(long, value_name = "OUTPUT")]
     buildroot: Option<PathBuf>,
@@ -360,6 +374,10 @@ fn scan(a: ScanArgs) -> ExitCode {
         yocto: a.yocto,
         yocto_image: a.yocto_image,
         yocto_cve: a.yocto_cve,
+        yocto_spdx: a.yocto_spdx,
+        no_yocto_spdx: a.no_yocto_spdx,
+        kernel_sources: a.kernel_sources,
+        kernel_vulns: a.kernel_vulns,
         buildroot: a.buildroot,
         show_info: a.show_info,
         config: a.config,

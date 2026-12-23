@@ -2,6 +2,45 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.7.1 (2026-12-23)
+
+Linux images: Yocto 6.0's SPDX 3 and sbom-cve-check output, kernel
+vulnerabilities narrowed down by the files the kernel was compiled from, and
+Rust crates as components of their own. Firmware scans are unchanged (their
+output is the same as 0.7.0's).
+
+- Yocto's SPDX 3 document for the image (`<image>.rootfs.spdx.json`, or the
+  `.sbom-cve-check.spdx.json` that sbom-cve-check enriches; `--yocto-spdx
+  FILE`, `--no-yocto-spdx` to leave it out) adds to the recipes from
+  `license.manifest`: CPEs (where no CVE JSON names them, in place of the
+  guess from the recipe name), package URLs, supplier, download location, and
+  Yocto's VEX statements, which come before the CVE JSON's statuses. Yocto
+  6.0 writes SPDX 3 only; an SPDX 2.2 file found is left out with a warning.
+- sbom-cve-check's `<image>.rootfs.sbom-cve-check.yocto.json` is read like
+  the cve-check JSON (same layout), before it when both are there.
+- Kernel: a kernel CVE matched by version whose files, as the kernel CNA's
+  record lists them (`programFiles`), are none of the files the kernel was
+  compiled from is `not_affected` (`vulnerable_code_not_present`, by
+  flashwarden); one with a compiled file stays affected and names the file.
+  The compiled files come from `--kernel-sources FILE`, Yocto's SPDX for the
+  kernel recipe (`SPDX_INCLUDE_COMPILED_SOURCES:pn-<kernel recipe> = "1"`),
+  or the kbuild `.cmd` files of the kernel build folder (Yocto's, unless
+  `rm_work` removed it; Buildroot's `output/build/linux-<version>`). The CNA
+  records come from `--kernel-vulns DIR` (a clone of the kernel's vulns
+  repository), else CVE.org, one record per CVE, cached for 24 hours. A CVE
+  without a file list is left as it was, with a warning. Yocto's own
+  `CVE_STATUS` and a `vex:` entry in `flashwarden.yaml` still decide first and
+  last, as before.
+- Rust crates: each crates.io crate a recipe or package uses becomes a
+  component with a `pkg:cargo` package URL and a dependency from it, read from
+  Yocto's SPDX (crate:// downloads, pkg:cargo) or the `Cargo.lock` of the
+  recipe's work folder (recipes built with cargo) or of Buildroot's
+  `output/build/<pkg>-<version>`. Crates are looked up in OSV (crates.io), and
+  OSV data files are matched by ecosystem, name and version range.
+- `scan.json` `inputs` lists the SPDX documents, Cargo.lock files and the
+  kernel's compiled sources read; the vulnerability lookups list the kernel
+  CNA or CVE.org.
+
 ## 0.7.0 (2026-12-23)
 
 Linux images built with Yocto or Buildroot: the same SBOM, CycloneDX, CVE

@@ -34,7 +34,7 @@ use serde_json::Value;
 
 use crate::build::{Build, Settings};
 use crate::scan::{slug, BuildStatus, Component, ImagePackage};
-use crate::{util, Error, Result};
+use crate::{crates, kernel, util, yocto_spdx, Error, Result};
 
 /// What a Yocto or Buildroot build says its image holds.
 #[derive(Clone, Debug)]
@@ -54,6 +54,21 @@ pub struct Image {
     pub warnings: Vec<String>,
     pub incomplete: Vec<String>,
     pub hints: Vec<String>,
+    /// The kernel's compiled source files, when the build shows them (0.7.1).
+    pub kernel_sources: Option<kernel::Sources>,
+}
+
+/// How to read a Yocto build (0.7.1).
+#[derive(Clone, Debug, Default)]
+pub struct YoctoOptions {
+    /// The image, e.g. core-image-minimal.
+    pub image: Option<String>,
+    /// The cve-check, vex or sbom-cve-check JSON, if not found.
+    pub cve_json: Option<PathBuf>,
+    /// The image's SPDX 3 document, if not found.
+    pub spdx: Option<PathBuf>,
+    /// Read no SPDX document: as 0.7.0.
+    pub no_spdx: bool,
 }
 
 // --- licences ---------------------------------------------------------------
@@ -700,6 +715,11 @@ fn find_cve_json(deploy: &Path, image: &str, manifest: &Path) -> Option<PathBuf>
     if stamped.starts_with(image) {
         wanted.insert(0, format!("{stamped}.json"));
     }
+    // Yocto 6.0's sbom-cve-check (0.7.1) first: the same JSON layout
+    wanted.insert(0, format!("{image}.rootfs.sbom-cve-check.yocto.json"));
+    if stamped.starts_with(image) {
+        wanted.insert(0, format!("{stamped}.sbom-cve-check.yocto.json"));
+    }
     for machine in util::list_dir(&deploy.join("images")).into_iter().filter(|p| p.is_dir()) {
         for w in &wanted {
             let p = machine.join(w);
@@ -736,7 +756,7 @@ fn text(v: Option<&Value>) -> Option<String> {
 /// A Yocto issue as a build status. Yocto's statuses: Patched (the version
 /// has the fix, or a patch applies it), Ignored (CVE_STATUS: does not apply,
 /// with why) and Unpatched.
-fn yocto_status(recipe: &str, issue: &Value) -> Option<BuildStatus> {
+fn yocto_status(recipe: &str, issue: &Value, tool: &str) -> Option<BuildStatus> {
     let id = text(issue.get("id"))?;
     let state = text(issue.get("status")).unwrap_or_default();
     let detail = text(issue.get("detail"));
@@ -771,7 +791,7 @@ fn yocto_status(recipe: &str, issue: &Value) -> Option<BuildStatus> {
         }
         "unpatched" => {
             s.status = "affected".into();
-            s.reason = format!("Yocto's cve-check: unpatched in {recipe}{why}");
+            s.reason = format!("Yocto's {tool}: unpatched in {recipe}{why}");
             s.description = text(issue.get("summary"));
             for key in ["scorev3", "scorev4", "scorev2"] {
                 if let Some(score) = text(issue.get(key)).and_then(|t| t.parse::<f64>().ok()).filter(|s| *s > 0.0) {
@@ -786,7 +806,17 @@ fn yocto_status(recipe: &str, issue: &Value) -> Option<BuildStatus> {
     Some(s)
 }
 
+/// The tool that wrote a CVE JSON, by its name.
+fn cve_tool(path: &Path) -> &'static str {
+    if util::name(path).contains(".sbom-cve-check.") {
+        "sbom-cve-check"
+    } else {
+        "cve-check"
+    }
+}
+
 fn read_cve_json(path: &Path) -> Result<HashMap<String, CveEntry>> {
+    let tool = cve_tool(path);
     let value: Value = serde_json::from_str(&read(path)?).map_err(|e| Error::msg(format!("{}: not JSON: {e}", path.display())))?;
     if !is_cve_json(&value) {
         return Err(Error::msg(format!("{}: not the JSON of Yocto's cve-check or vex class (no \"package\" list)", path.display())));
@@ -812,7 +842,7 @@ fn read_cve_json(path: &Path) -> Result<HashMap<String, CveEntry>> {
             }
         }
         for issue in p.get("issue").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(s) = yocto_status(&name, issue) {
+            if let Some(s) = yocto_status(&name, issue, tool) {
                 if !entry.statuses.iter().any(|x| x.id == s.id) {
                     entry.statuses.push(s);
                 }
@@ -826,6 +856,13 @@ fn read_cve_json(path: &Path) -> Result<HashMap<String, CveEntry>> {
 /// Read a Yocto image: `path` is the build folder (TOPDIR), TMPDIR or the
 /// deploy folder, or the image's license.manifest itself.
 pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) -> Result<Image> {
+    read_yocto_with(path, &YoctoOptions { image: wanted.map(String::from), cve_json: cve_json.map(Path::to_path_buf), ..Default::default() })
+}
+
+/// Read a Yocto image, with Yocto's SPDX 3 documents where there are some (0.7.1).
+pub fn read_yocto_with(path: &Path, options: &YoctoOptions) -> Result<Image> {
+    let wanted = options.image.as_deref();
+    let cve_json = options.cve_json.as_deref();
     let mut warnings = Vec::new();
     let mut hints = Vec::new();
     let (topdir, tmp, deploy, manifest) = if path.is_file() {
@@ -892,16 +929,40 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
     let cve: HashMap<String, CveEntry> = match &cve_path {
         Some(p) => {
             let read = read_cve_json(p)?;
-            inputs.push(("cve-check or vex JSON".into(), util::shown(p)));
+            let what = if cve_tool(p) == "sbom-cve-check" { "sbom-cve-check JSON" } else { "cve-check or vex JSON" };
+            inputs.push((what.into(), util::shown(p)));
             read
         }
-        None => {
-            hints.push(
-                "no cve-check or vex JSON for this image, so each recipe's CPE product is guessed from its name (Yocto's default when CVE_PRODUCT is not set) and patched or ignored vulnerabilities are not known; add INHERIT += \"vex\" (or \"cve-check\") to local.conf, build the image again and scan again".into(),
-            );
-            HashMap::new()
-        }
+        None => HashMap::new(),
     };
+
+    // Yocto's own SPDX 3 document for the image (0.7.1)
+    let stamped = util::name(manifest.parent().unwrap_or(Path::new("")));
+    let spdx_path = match (&options.spdx, options.no_spdx) {
+        (_, true) => None,
+        (Some(p), _) => Some(util::resolve(p)),
+        (None, _) => yocto_spdx::find_image(&deploy, &image, &stamped),
+    };
+    let spdx = match &spdx_path {
+        Some(p) => match yocto_spdx::read(p) {
+            Ok(d) => {
+                inputs.push(("Yocto SPDX 3".into(), util::shown(p)));
+                Some(d)
+            }
+            Err(e) if options.spdx.is_some() => return Err(e),
+            Err(e) => {
+                warnings.push(format!("{e}; scanned without it"));
+                None
+            }
+        },
+        None => None,
+    };
+    if cve_path.is_none() {
+        hints.push(match &spdx {
+            None => "no cve-check or vex JSON for this image, so each recipe's CPE product is guessed from its name (Yocto's default when CVE_PRODUCT is not set) and patched or ignored vulnerabilities are not known; add INHERIT += \"vex\" (or \"cve-check\") to local.conf, build the image again and scan again".into(),
+            Some(_) => "no cve-check, vex or sbom-cve-check JSON for this image, so patched or ignored vulnerabilities are known only from the VEX statements in Yocto's SPDX; on Yocto 6.0 run `bitbake-config-build enable-fragment core/yocto/sbom-cve-check`, build the image again and scan again".into(),
+        });
+    }
 
     let mut components = Vec::new();
     let mut skipped = 0;
@@ -948,8 +1009,20 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
         .filter(|p| *p != "library")
         .map(String::from);
         let version = entry.and_then(|e| e.version.clone()).or_else(|| comp.version.clone()).map(|v| cve_version(&v));
+        let names: Vec<String> = packages.iter().map(|p| p.name.clone()).collect();
+        let pkgs: Vec<&yocto_spdx::Package> = spdx.as_ref().map(|d| d.for_recipe(recipe, &names)).unwrap_or_default();
+        let mut spdx_products: Vec<(String, String)> = Vec::new();
+        for c in pkgs.iter().flat_map(|p| p.cpes.iter()) {
+            if let Some((v, p, _)) = crate::vulns::cpe_parts(c) {
+                let pair = (if v.is_empty() { "*".to_string() } else { v.to_lowercase() }, p.to_lowercase());
+                if !spdx_products.contains(&pair) {
+                    spdx_products.push(pair);
+                }
+            }
+        }
         let products: Vec<(String, String)> = match entry {
             Some(e) => e.products.clone(),
+            None if !spdx_products.is_empty() => spdx_products.clone(),
             None if kernel => vec![("linux".into(), "linux_kernel".into())],
             None if recipe.starts_with("u-boot") => vec![("denx".into(), "u-boot".into())],
             None => vec![("*".into(), bpn(recipe))],
@@ -959,7 +1032,12 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
             comp.cpe = Some(cpes.remove(0));
             comp.more_cpes = cpes;
         }
-        if entry.is_none() {
+        if entry.is_none() && !spdx_products.is_empty() {
+            comp.notes.push(format!(
+                "CPE product from Yocto's SPDX ({})",
+                products.iter().map(|(v, p)| if v == "*" { p.clone() } else { format!("{v}:{p}") }).collect::<Vec<_>>().join(", ")
+            ));
+        } else if entry.is_none() {
             comp.notes.push(format!(
                 "CPE product guessed from the recipe name ({}), as Yocto does when CVE_PRODUCT is not set; no cve-check or vex JSON was read",
                 products.iter().map(|(v, p)| if v == "*" { p.clone() } else { format!("{v}:{p}") }).collect::<Vec<_>>().join(", ")
@@ -970,7 +1048,17 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
         if version.as_deref() != comp.version.as_deref() {
             comp.cve_version = version;
         }
-        comp.build_statuses = entry.map(|e| e.statuses.clone()).unwrap_or_default();
+        // Yocto's SPDX: package URL, supplier, download, VEX (0.7.1)
+        comp.purl = pkgs.iter().flat_map(|p| p.purls.iter()).find(|u| !u.starts_with("pkg:cargo/")).cloned();
+        comp.supplier = pkgs.iter().find_map(|p| p.supplier.clone());
+        comp.download = pkgs.iter().find_map(|p| p.download.clone());
+        let mut statuses = spdx.as_ref().map(|d| d.vex_for(&pkgs)).unwrap_or_default();
+        for s in entry.map(|e| e.statuses.clone()).unwrap_or_default() {
+            if !statuses.iter().any(|x| x.id == s.id) {
+                statuses.push(s);
+            }
+        }
+        comp.build_statuses = statuses;
         comp.packages = packages.clone();
         let names: Vec<String> = packages.iter().filter(|p| p.files.is_empty()).map(|p| p.name.clone()).collect();
         if !names.is_empty() {
@@ -987,6 +1075,64 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
     }
     if skipped > 0 {
         warnings.push(format!("{skipped} package group(s) (packagegroup-*) left out: they hold no code of their own"));
+    }
+
+    // Rust crates (0.7.1): from Yocto's SPDX, else the recipes' Cargo.lock
+    let mut found: Vec<(crates::Crate, Vec<String>, String)> = Vec::new();
+    if let Some(d) = &spdx {
+        let from = format!("Yocto's SPDX ({})", util::name(&d.path));
+        for c in &d.crates {
+            add_crate(&mut found, crates::Crate { name: c.name.clone(), version: c.version.clone() }, &c.owners, &from);
+        }
+    }
+    if let Some(t) = &tmp {
+        let covered: HashSet<String> = found.iter().flat_map(|(_, users, _)| users.iter().cloned()).collect();
+        for recipe in recipes.keys() {
+            if covered.contains(recipe) || !uses_cargo(t, recipe) {
+                continue;
+            }
+            for lock in crates::yocto_locks(t, recipe) {
+                let (list, other) = crates::read_lock(&util::read_text_or_empty(&lock));
+                let from = format!("Cargo.lock ({})", util::shown(&lock));
+                for c in list {
+                    add_crate(&mut found, c, std::slice::from_ref(recipe), &from);
+                }
+                if other > 0 {
+                    warnings.push(format!("{recipe}: {other} crate(s) from git or another registry in {} left out", util::shown(&lock)));
+                }
+                inputs.push((format!("Cargo.lock of {recipe}"), util::shown(&lock)));
+            }
+        }
+    }
+    let users = crate_components(&mut components, found);
+
+    // the kernel's compiled sources (0.7.1)
+    let mut kernel_sources = None;
+    if let Some(krecipe) = recipes.iter().find(|(r, p)| is_kernel(r, p)).map(|(r, _)| r.clone()) {
+        if !options.no_spdx {
+            if let Some(p) = yocto_spdx::find_recipe(&deploy, &krecipe, machine.as_deref()) {
+                match yocto_spdx::read(&p) {
+                    Ok(d) if !d.sources.is_empty() => {
+                        kernel_sources = Some(kernel::Sources {
+                            files: d.sources,
+                            from: format!("Yocto's SPDX for {krecipe}, SPDX_INCLUDE_COMPILED_SOURCES"),
+                            path: util::shown(&p),
+                        })
+                    }
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("{e}; the kernel's compiled sources were not read from it")),
+                }
+            }
+        }
+        if kernel_sources.is_none() {
+            kernel_sources = tmp.as_deref().and_then(|t| kernel::yocto_build(t, &krecipe)).and_then(|b| kernel::from_build(&b));
+        }
+        match &kernel_sources {
+            Some(k) => inputs.push(("kernel compiled sources".into(), k.path.clone())),
+            None => hints.push(format!(
+                "no list of the files the kernel ({krecipe}) was compiled from, so its vulnerabilities are matched by version only; set SPDX_INCLUDE_COMPILED_SOURCES:pn-{krecipe} = \"1\" (it needs kernel debug information), or keep the kernel build folder (rm_work removes its .cmd files), or give --kernel-sources"
+            )),
+        }
     }
 
     let arch = yocto_arch(tmp.as_deref()).map(|a| arch_family(&a)).unwrap_or_else(|| "unknown".into());
@@ -1016,7 +1162,8 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
         parameters.insert("distro".into(), d.clone());
     }
     parameters.insert("target_arch".into(), arch.clone());
-    let (components, depends) = finish(components, &BTreeMap::new());
+    let (components, mut depends) = finish(components, &BTreeMap::new());
+    crate_edges(&components, &users, &mut depends);
     Ok(Image {
         build: build("Yocto", &topdir, &deploy, &product, &image, outputs, parameters),
         product,
@@ -1028,7 +1175,51 @@ pub fn read_yocto(path: &Path, wanted: Option<&str>, cve_json: Option<&Path>) ->
         warnings,
         incomplete: Vec::new(),
         hints,
+        kernel_sources,
     })
+}
+
+/// Whether a recipe is built with cargo: its work folder has cargo_home.
+fn uses_cargo(tmp: &Path, recipe: &str) -> bool {
+    util::list_dir(&tmp.join("work")).iter().any(|arch| util::list_dir(&arch.join(recipe)).iter().any(|v| v.join("cargo_home").is_dir()))
+}
+
+fn add_crate(found: &mut Vec<(crates::Crate, Vec<String>, String)>, c: crates::Crate, users: &[String], from: &str) {
+    match found.iter_mut().find(|(x, _, _)| *x == c) {
+        Some((_, u, _)) => {
+            for user in users {
+                if !u.contains(user) {
+                    u.push(user.clone());
+                }
+            }
+        }
+        None => found.push((c, users.to_vec(), from.to_string())),
+    }
+}
+
+/// Add the crates as components; returns package URL -> the names of the
+/// components that use them.
+fn crate_components(components: &mut Vec<Component>, found: Vec<(crates::Crate, Vec<String>, String)>) -> HashMap<String, Vec<String>> {
+    let mut users = HashMap::new();
+    for (c, mut who, from) in found {
+        who.retain(|w| components.iter().any(|x| x.identity_from != "cargo" && x.name == *w));
+        who.sort();
+        components.push(crates::component(&c, &who, &from));
+        users.insert(c.purl(), who);
+    }
+    users
+}
+
+/// Dependencies from the recipes or packages to the crates they use.
+fn crate_edges(components: &[Component], users: &HashMap<String, Vec<String>>, depends: &mut BTreeMap<String, BTreeSet<String>>) {
+    for (j, c) in components.iter().enumerate().filter(|(_, c)| c.identity_from == "cargo") {
+        let Some(who) = c.purl.as_ref().and_then(|p| users.get(p)) else { continue };
+        for (i, u) in components.iter().enumerate() {
+            if u.identity_from != "cargo" && who.contains(&u.name) {
+                depends.entry(format!("{}#{i}", u.key)).or_default().insert(format!("{}#{j}", c.key));
+            }
+        }
+    }
 }
 
 // --- Buildroot --------------------------------------------------------------
@@ -1109,6 +1300,7 @@ pub fn read_buildroot(path: &Path, show_info: Option<&Path>) -> Result<Image> {
     let legal = output.join("legal-info/manifest.csv");
     let mut components = Vec::new();
     let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut found_crates: Vec<(crates::Crate, Vec<String>, String)> = Vec::new();
     if let Some(info) = &info {
         let value: Value =
             serde_json::from_str(&read(info)?).map_err(|e| Error::msg(format!("{}: not JSON (make show-info writes JSON): {e}", info.display())))?;
@@ -1161,6 +1353,17 @@ pub fn read_buildroot(path: &Path, show_info: Option<&Path>) -> Result<Image> {
             }
             let on: Vec<String> = p.get("dependencies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
             deps.insert(name.clone(), on);
+            if let Some(lock) = crates::buildroot_lock(&output, &name, comp.version.as_deref()) {
+                let (list, other) = crates::read_lock(&util::read_text_or_empty(&lock));
+                let from = format!("Cargo.lock ({})", util::shown(&lock));
+                for c in list {
+                    add_crate(&mut found_crates, c, std::slice::from_ref(&name), &from);
+                }
+                if other > 0 {
+                    warnings.push(format!("{name}: {other} crate(s) from git or another registry in {} left out", util::shown(&lock)));
+                }
+                inputs.push((format!("Cargo.lock of {name}"), util::shown(&lock)));
+            }
             components.push(comp);
         }
         if host > 0 {
@@ -1221,7 +1424,20 @@ pub fn read_buildroot(path: &Path, show_info: Option<&Path>) -> Result<Image> {
         warnings.push(format!("no .config at {}, so the target's processor is not known", util::shown(&config_path)));
     }
     let outputs = unique_files(util::list_dir(&output.join("images")).into_iter().filter(|p| p.is_file()).collect());
-    let (components, depends) = finish(components, &deps);
+    // the kernel's compiled sources (0.7.1)
+    let mut kernel_sources = None;
+    if let Some(linux) = components.iter().find(|c| c.purpose.as_deref() == Some("operating-system")) {
+        kernel_sources = kernel::buildroot_build(&output, linux.version.as_deref()).and_then(|b| kernel::from_build(&b));
+        match &kernel_sources {
+            Some(k) => inputs.push(("kernel compiled sources".into(), k.path.clone())),
+            None => hints.push(
+                "no kernel build folder with .cmd files in output/build, so the kernel's vulnerabilities are matched by version only; scan before make clean, or give --kernel-sources".into(),
+            ),
+        }
+    }
+    let users = crate_components(&mut components, found_crates);
+    let (components, mut depends) = finish(components, &deps);
+    crate_edges(&components, &users, &mut depends);
     Ok(Image {
         build: build("Buildroot", &output, &output, &product, defconfig.as_deref().unwrap_or(""), outputs, parameters),
         product,
@@ -1233,6 +1449,7 @@ pub fn read_buildroot(path: &Path, show_info: Option<&Path>) -> Result<Image> {
         warnings,
         incomplete: Vec::new(),
         hints,
+        kernel_sources,
     })
 }
 
