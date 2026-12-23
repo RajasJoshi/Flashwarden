@@ -16,4 +16,5 @@
   License 2.0.
 - `vex-hints.json`: Flashwarden's own list of the source files a few known
   vulnerabilities are in, so that the linker map can show whether that code is
-  in the image. It is not a vulnerability database.
+  in the image, and (0.6.1) which only affect FreeRTOS ports that use the
+  MPU. It is not a vulnerability database.

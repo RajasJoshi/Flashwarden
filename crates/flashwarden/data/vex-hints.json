@@ -1,5 +1,5 @@
 {
-  "about": "Not a vulnerability database. For a few known vulnerabilities in embedded libraries, which source files the vulnerable code is in, so that Flashwarden can use the linker map to tell whether that code is in the image. A pattern without a slash matches a file name; one with a slash matches the path inside the component (or, with anywhere, inside any component). Listing more files than needed is the safe direction: a vulnerability is proposed as not affecting the firmware only when none of the listed files is linked.",
+  "about": "Not a vulnerability database. For a few known vulnerabilities in embedded libraries, which source files the vulnerable code is in, so that Flashwarden can use the linker map to tell whether that code is in the image. A pattern without a slash matches a file name; one with a slash matches the path inside the component (or, with anywhere, inside any component). Listing more files than needed is the safe direction: a vulnerability is proposed as not affecting the firmware only when none of the listed files is linked. An entry with mpu true is for a vulnerability that only affects FreeRTOS ports that use the MPU (memory protection unit): it is proposed as not affecting the firmware only when the linker map shows a FreeRTOS port without the MPU in the image and no MPU wrapper code, and FreeRTOSConfig.h does not turn the MPU on. An entry's config lists FreeRTOSConfig.h settings the vulnerability also needs, with the value FreeRTOS uses when the setting is left out.",
   "hints": [
     {
       "ids": ["CVE-2021-31571"],
@@ -18,8 +18,24 @@
     },
     {
       "ids": ["CVE-2021-43997"],
-      "files": ["*_MPU/*", "*ARM_CM23*", "*ARM_CM33*", "*ARM_CM35P*", "*ARM_CM55*", "*ARM_CM85*", "mpu_wrappers*.c"],
-      "where": "the FreeRTOS ports that use the MPU"
+      "mpu": true,
+      "where": "the privilege functions of the MPU ports, xPortRaisePrivilege and vPortResetPrivilege"
+    },
+    {
+      "ids": ["CVE-2024-28115"],
+      "mpu": true,
+      "where": "the MPU wrappers of the ARMv7-M MPU ports and of the ARMv8-M ports with configENABLE_MPU 1"
+    },
+    {
+      "ids": ["CVE-2026-77234"],
+      "mpu": true,
+      "where": "the system call entry of the MPU ports"
+    },
+    {
+      "ids": ["CVE-2026-77237"],
+      "mpu": true,
+      "config": [{"macro": "configUSE_QUEUE_SETS", "value": "1", "default": "0"}],
+      "where": "xQueueAddToSet(), called as a system call on the MPU ports"
     },
     {
       "ids": [

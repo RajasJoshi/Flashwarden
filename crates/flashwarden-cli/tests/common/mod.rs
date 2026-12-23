@@ -195,6 +195,12 @@ fn outputs(dir: &Path) -> BTreeMap<String, String> {
 /// The SPDX check differs on purpose: the reference used spdx-python-model,
 /// this program the official JSON schema.
 fn normalise(name: &str, text: &str) -> String {
+    // 0.6.1 names GCC's and newlib's CPEs (gnu:gcc, newlib_project:newlib).
+    if name.ends_with(".spdx.json") || name.ends_with(".cdx.json") {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        strip_toolchain_cpes(&mut value);
+        return serde_json::to_string_pretty(&value).unwrap();
+    }
     if name.ends_with("report.json") {
         let mut value: Value = serde_json::from_str(text).unwrap();
         if let Some(tools) = value.get_mut("tools").and_then(Value::as_object_mut) {
@@ -214,6 +220,28 @@ fn normalise(name: &str, text: &str) -> String {
         return text.lines().filter(|l| !l.starts_with("| spdx |") && !l.starts_with("- Flashwarden ")).collect::<Vec<_>>().join("\n");
     }
     text.to_string()
+}
+
+fn strip_toolchain_cpes(value: &mut Value) {
+    let toolchain = |v: &Value| v.as_str().is_some_and(|c| c.starts_with("cpe:2.3:a:gnu:gcc:") || c.starts_with("cpe:2.3:a:newlib_project:newlib:"));
+    match value {
+        Value::Object(map) => {
+            if map.get("cpe").is_some_and(toolchain) {
+                map.shift_remove("cpe");
+            }
+            if let Some(Value::Array(ids)) = map.get_mut("externalIdentifier") {
+                ids.retain(|i| !toolchain(&i["identifier"]));
+                if ids.is_empty() {
+                    map.shift_remove("externalIdentifier");
+                }
+            }
+            for v in map.values_mut() {
+                strip_toolchain_cpes(v);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_toolchain_cpes),
+        _ => {}
+    }
 }
 
 // --- files and builds

@@ -477,3 +477,260 @@ fn validate_command_checks_cyclonedx_files() {
     assert_eq!(code, 1);
     assert!(stdout.contains("type"), "{stdout}");
 }
+
+// --- 0.6.1: MPU-only FreeRTOS records, toolchain CPEs, duplicates ----------
+
+/// NVD records shaped like the ones the STM32F3 firmware's 0.6.0 scan got:
+/// three that only affect ports with the MPU, one made-up record whose
+/// description alone says so, and the same link listed twice (the NVD lists
+/// a link once for each organisation that added it).
+fn nvd_mpu_records() -> Vec<Value> {
+    let range = |start: Option<&str>, end: &str| {
+        let mut m = json!({"vulnerable": true, "criteria": "cpe:2.3:a:amazon:freertos:*:*:*:*:*:*:*:*", "versionEndExcluding": end});
+        if let Some(s) = start {
+            m["versionStartIncluding"] = json!(s);
+        }
+        m
+    };
+    let high = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H";
+    let mut out = vec![
+        cve("CVE-2026-77234", "Improper input validation in FreeRTOS-Kernel before 11.3.1 might allow an unprivileged task on MPU-enabled ports to execute code in privileged kernel context.", high, 8.8, "HIGH", range(Some("7.0.0"), "11.3.1")),
+        cve("CVE-2026-77237", "Missing queue-set type validation in xQueueAddToSet() in the FreeRTOS-Kernel before 11.3.1 might allow an unprivileged task on MPU-enabled ports with configUSE_QUEUE_SETS=1 to read privileged kernel memory.", high, 8.4, "HIGH", range(Some("7.4.0"), "11.3.1")),
+        cve("CVE-2024-28115", "FreeRTOS Kernel versions through 10.6.1 do not sufficiently protect against local privilege escalation via Return Oriented Programming techniques. These issues affect ARMv7-M MPU ports, and ARMv8-M ports with Memory Protected Unit (MPU) support enabled (i.e. `configENABLE_MPU` set to 1).", high, 7.8, "HIGH", range(None, "10.6.2")),
+        cve("CVE-2099-0077", "A made-up FreeRTOS record: an unprivileged task on MPU ports can read kernel memory.", high, 5.5, "MEDIUM", range(None, "99.0")),
+    ];
+    for r in out.iter_mut() {
+        let url = json!({"url": format!("https://github.com/FreeRTOS/FreeRTOS-Kernel/security/advisories/{}", s(&r["cve"]["id"])), "source": "security-advisories@github.com"});
+        let again = json!({"url": url["url"].clone(), "source": "af854a3a-2127-422b-91ae-364da2661108"});
+        r["cve"]["references"] = json!([url, again]);
+    }
+    out
+}
+
+/// GCC and newlib records: one for arm64 with its range given as a date (as
+/// the NVD lists CVE-2023-4039), one for any processor given as a date, one
+/// that compares, and a newlib one fixed long ago.
+fn nvd_toolchain_records() -> Vec<Value> {
+    let gcc = |extra: Value| {
+        let mut m = json!({"vulnerable": true, "criteria": "cpe:2.3:a:gnu:gcc:*:*:*:*:*:*:*:*"});
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        m
+    };
+    let medium = "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:L/A:L";
+    vec![
+        cve(
+            "CVE-2023-4039",
+            "A failure in the -fstack-protector feature in GCC-based toolchains that target AArch64.",
+            medium,
+            4.8,
+            "MEDIUM",
+            gcc(json!({"criteria": "cpe:2.3:a:gnu:gcc:*:*:*:*:*:*:arm64:*", "versionEndExcluding": "2023-09-12"})),
+        ),
+        cve("CVE-2099-0200", "A made-up GCC record whose range is a date.", medium, 4.8, "MEDIUM", gcc(json!({"versionEndExcluding": "2099-01-01"}))),
+        cve(
+            "CVE-2099-0201",
+            "A made-up GCC record that generates wrong code.",
+            medium,
+            4.8,
+            "MEDIUM",
+            gcc(json!({"versionStartIncluding": "4.0", "versionEndExcluding": "99.0"})),
+        ),
+        cve(
+            "CVE-2021-3420",
+            "A flaw was found in newlib in versions prior to 4.0.0.",
+            medium,
+            4.8,
+            "MEDIUM",
+            json!({"vulnerable": true, "criteria": "cpe:2.3:a:newlib_project:newlib:*:*:*:*:*:*:*:*", "versionEndExcluding": "4.0.0"}),
+        ),
+    ]
+}
+
+/// The FreeRTOS project above, with a port (linked), the MPU wrappers
+/// (compiled, not linked, as without portUSING_MPU_WRAPPERS), a
+/// FreeRTOSConfig.h in your code, and newlib's libc_nano linked.
+fn port_project(t: &T, name: &str, port: &str, config: &str) -> PathBuf {
+    let root = t.p(name);
+    write(root.join(".project"), "<projectDescription><name>demo</name></projectDescription>");
+    write(root.join(".cproject"), CPROJECT);
+    write(root.join("Core/Inc/FreeRTOSConfig.h"), config);
+    write(
+        root.join("Core/Src/main.c"),
+        "#include <string.h>\n#include \"task.h\"\n#include \"../Inc/FreeRTOSConfig.h\"\nint helper(void); int q(void); int h(void); int port_start(void);\nchar demo_name[8];\nint main(void) { return helper() + q() + h() + port_start() + (int)strlen(demo_name); }\nvoid _start(void) { main(); }\n",
+    );
+    let rtos = root.join("Middlewares/FreeRTOS/Source");
+    write(rtos.join("include/task.h"), "#define tskKERNEL_VERSION_NUMBER \"V10.0.1\"\n");
+    write(rtos.join("tasks.c"), "#include \"task.h\"\nint helper(void) { return 0; }\n");
+    write(rtos.join("queue.c"), "#include \"task.h\"\nint q(void) { return 1; }\n");
+    write(rtos.join("portable/MemMang/heap_4.c"), "#include \"task.h\"\nint h(void) { return 3; }\n");
+    write(rtos.join(format!("portable/GCC/{port}/port.c")), "#include \"task.h\"\nint port_start(void) { return 4; }\n");
+    write(rtos.join("portable/Common/mpu_wrappers.c"), "#include \"task.h\"\nint mpu_wrapper(void) { return 5; }\n");
+    let port_c = format!("Middlewares/FreeRTOS/Source/portable/GCC/{port}/port.c");
+    compile_project(
+        &root,
+        &[
+            "Core/Src/main.c",
+            "Middlewares/FreeRTOS/Source/tasks.c",
+            "Middlewares/FreeRTOS/Source/queue.c",
+            "Middlewares/FreeRTOS/Source/portable/MemMang/heap_4.c",
+            &port_c,
+            "Middlewares/FreeRTOS/Source/portable/Common/mpu_wrappers.c",
+        ],
+        &["-lc_nano"],
+    );
+    root
+}
+
+fn statement<'a>(out: &'a Value, id: &str) -> &'a Value {
+    out["vulnerabilities"]["statements"].as_array().unwrap().iter().find(|x| x["id"] == id).unwrap_or_else(|| panic!("no {id}"))
+}
+
+#[test]
+fn mpu_only_freertos_records_follow_the_linked_port() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.6.1: the MPU port rule
+    let mut data = nvd_freertos();
+    data["vulnerabilities"].as_array_mut().unwrap().extend(nvd_mpu_records());
+    let nvd = write(t.p("nvd.json"), &data.to_string());
+    let args = |project: &Path, out: &Path| -> Vec<String> {
+        ["scan", "--cubeide", &project.display().to_string(), "-o", &out.display().to_string(), "--cve-offline", "--cve-data", &nvd.display().to_string()]
+            .iter()
+            .map(|a| a.to_string())
+            .collect()
+    };
+
+    // The STM32F3 firmware's case: the ARM_CM4F port, no MPU.
+    let f3 = port_project(&t, "f3", "ARM_CM4F", "#define configUSE_QUEUE_SETS 0\n#define configENABLE_MPU 0\n");
+    let out = t.p("out-f3");
+    let (code, _, err) = t.run(&args(&f3, &out));
+    assert_eq!(code, 0, "{err}");
+    let found = statuses(&out);
+    assert_eq!(found["CVE-2021-31571"].0, "affected");
+    assert_eq!(found["CVE-2021-32020"].0, "affected");
+    for id in ["CVE-2026-77234", "CVE-2026-77237", "CVE-2024-28115", "CVE-2099-0077"] {
+        assert_eq!(found[id], ("not_affected".into(), Some("vulnerable_code_not_present".into())), "{id}");
+    }
+    let record = scan_json(&out);
+    assert_eq!(record["vulnerabilities"]["counts"]["affected"], 2);
+    let detail = s(&statement(&record, "CVE-2026-77234")["detail"]).to_string();
+    assert!(detail.contains("only FreeRTOS ports that use the MPU are affected"), "{detail}");
+    assert!(detail.contains("portable/GCC/ARM_CM4F/port.c, a port without MPU support"), "{detail}");
+    assert!(detail.contains("MPU wrapper code is not linked (linker map)"), "{detail}");
+    assert!(s(&statement(&record, "CVE-2099-0077")["detail"]).starts_with("the record's description says only FreeRTOS ports"));
+    // each link once in the VEX
+    let vex = json(out.join("firmware.vex.cdx.json"));
+    for v in vex["vulnerabilities"].as_array().unwrap() {
+        let urls: Vec<&str> = v["advisories"].as_array().map(|a| a.iter().map(|x| s(&x["url"])).collect()).unwrap_or_default();
+        let unique: std::collections::BTreeSet<&&str> = urls.iter().collect();
+        assert_eq!(urls.len(), unique.len(), "{}: {urls:?}", v["id"]);
+    }
+    assert_valid_cdx(&out.join("firmware.vex.cdx.json"));
+
+    // An ARMv7-M MPU port: affected, except where FreeRTOSConfig.h turns off
+    // what the record also needs (queue sets, off by default).
+    let mpu = port_project(&t, "mpu", "ARM_CM4_MPU", "#define configUSE_PREEMPTION 1\n");
+    let out = t.p("out-mpu");
+    assert_eq!(t.run(&args(&mpu, &out)).0, 0);
+    let found = statuses(&out);
+    assert_eq!(found["CVE-2026-77234"].0, "affected");
+    assert_eq!(found["CVE-2024-28115"].0, "affected");
+    assert_eq!(found["CVE-2026-77237"], ("not_affected".into(), Some("vulnerable_code_not_present".into())));
+    assert!(s(&statement(&scan_json(&out), "CVE-2026-77237")["detail"]).contains("FreeRTOSConfig.h leaves it out, so it is 0"));
+    write(mpu.join("Core/Inc/FreeRTOSConfig.h"), "#define configUSE_QUEUE_SETS 1\n");
+    let out = t.p("out-mpu-sets");
+    assert_eq!(t.run(&args(&mpu, &out)).0, 0);
+    assert_eq!(statuses(&out)["CVE-2026-77237"].0, "affected");
+
+    // An ARMv8-M port: FreeRTOSConfig.h's configENABLE_MPU decides.
+    let v8 = port_project(&t, "v8", "ARM_CM33_NTZ", "#define configENABLE_MPU 1\n");
+    let out = t.p("out-v8");
+    assert_eq!(t.run(&args(&v8, &out)).0, 0);
+    assert_eq!(statuses(&out)["CVE-2024-28115"].0, "affected");
+    write(v8.join("Core/Inc/FreeRTOSConfig.h"), "#define configENABLE_MPU 0\n");
+    let out = t.p("out-v8-off");
+    assert_eq!(t.run(&args(&v8, &out)).0, 0);
+    assert_eq!(statuses(&out)["CVE-2024-28115"].0, "not_affected");
+    write(v8.join("Core/Inc/FreeRTOSConfig.h"), "#define configUSE_PREEMPTION 1\n");
+    let out = t.p("out-v8-unset");
+    assert_eq!(t.run(&args(&v8, &out)).0, 0);
+    assert_eq!(statuses(&out)["CVE-2024-28115"].0, "under_investigation");
+}
+
+#[test]
+fn gcc_and_newlib_are_looked_up_by_their_nvd_cpes() {
+    needs!("arm-none-eabi-gcc");
+    let t = T::new();
+    t.changed_since_reference(); // 0.6.1: GCC and newlib have CPEs
+    let project = port_project(&t, "demo", "ARM_CM4F", "#define configUSE_QUEUE_SETS 0\n");
+    // Debian's newlib keeps _newlib_version.h where the scan does not look
+    // (Arm's toolchain and Arch's package keep it beside the libraries), so
+    // the version is set here; a version set this way gets the CPE too
+    write(project.join("flashwarden.yaml"), "overrides:\n  - component: newlib-c_nano\n    version: '4.5.0'\n");
+    let nvd = write(t.p("nvd.json"), &json!({"vulnerabilities": nvd_toolchain_records()}).to_string());
+    let out = t.p("out");
+    let (code, _, err) = scan(&t, &project, &out, &["--cve-offline", "--cve-data", &nvd.display().to_string()]);
+    assert_eq!(code, 0, "{err}");
+    let record = scan_json(&out);
+    let checked: Vec<&str> = record["vulnerabilities"]["checked"].as_array().unwrap().iter().map(s).collect();
+    assert!(checked.contains(&"GNU Arm Embedded GCC"), "{checked:?}");
+    assert!(checked.iter().any(|c| c.starts_with("newlib libc_nano")), "{checked:?}");
+    let not_checked: Vec<String> = record["vulnerabilities"]["not_checked"].as_array().unwrap().iter().map(|c| s(&c["component"]).to_string()).collect();
+    assert!(!not_checked.iter().any(|c| c == "GNU Arm Embedded GCC" || c.starts_with("newlib libc")), "{not_checked:?}");
+    let found = statuses(&out);
+    assert!(!found.contains_key("CVE-2023-4039")); // arm64 only
+    assert!(!found.contains_key("CVE-2021-3420")); // fixed in newlib 4.0.0
+    assert_eq!(found["CVE-2099-0200"].0, "under_investigation"); // a date is not a version
+    assert!(s(&statement(&record, "CVE-2099-0200")["detail"]).contains("gives the affected versions by date"));
+    assert_eq!(found["CVE-2099-0201"].0, "under_investigation"); // the compiler is not in the image
+    assert!(s(&statement(&record, "CVE-2099-0201")["detail"]).contains("GCC is the compiler, not code in the image"));
+    let bom = json(out.join("firmware.cdx.json"));
+    let comps = bom["components"].as_array().unwrap();
+    let gcc = comps.iter().find(|c| c["name"] == "GNU Arm Embedded GCC").unwrap();
+    assert!(s(&gcc["cpe"]).starts_with("cpe:2.3:a:gnu:gcc:"), "{gcc}");
+    let libc = comps.iter().find(|c| s(&c["name"]).starts_with("newlib libc_nano")).unwrap();
+    assert!(s(&libc["cpe"]).starts_with("cpe:2.3:a:newlib_project:newlib:"), "{libc}");
+    assert!(comps.iter().find(|c| c["name"] == "libgcc").is_none_or(|c| c.get("cpe").is_none()));
+    if let Some(libgcc) = record["vulnerabilities"]["not_checked"].as_array().unwrap().iter().find(|c| c["component"] == "libgcc") {
+        assert!(s(&libgcc["reason"]).contains("looked up for the compiler"));
+    }
+}
+
+#[test]
+fn components_sharing_a_package_url_are_looked_up_once_in_osv() {
+    needs!("arm-none-eabi-gcc");
+    if !have("curl") {
+        eprintln!("skipped: needs curl");
+        return;
+    }
+    let t = T::new();
+    t.changed_since_reference(); // 0.6.1
+    let project = freertos_project(&t);
+    // a second component with FreeRTOS's package URL, as the HAL and the
+    // CMSIS-RTOS2 wrapper of an STM32Cube package share theirs
+    write(
+        project.join("flashwarden.yaml"),
+        &format!("opaque:\n  - name: FreeRTOS copy\n    version: 'V10.0.1'\n    sha256: {SHA}\n    purl: 'pkg:github/FreeRTOS/FreeRTOS-Kernel@V10.0.1'\n    shipped: separately\n"),
+    );
+    write(t.p("api/osv/v1/query"), &json!({"vulns": [osv_16525()]}).to_string());
+    let out = t.p("out");
+    let done = std::process::Command::new(BIN)
+        .args(["scan", "--cubeide", &project.display().to_string(), "-o", &out.display().to_string(), "--cve", "--cve-source", "osv"])
+        .env("XDG_CONFIG_HOME", &t.xdg)
+        .env("XDG_CACHE_HOME", &t.cache)
+        .env("STM32CUBE_REPOSITORY", t.p("none"))
+        .env("SOURCE_DATE_EPOCH", "1798822920")
+        .env("FLASHWARDEN_OSV_URL", format!("file://{}", t.p("api/osv").display()))
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let record = scan_json(&out)["vulnerabilities"].clone();
+    let osv: Vec<&Value> = record["lookups"].as_array().unwrap().iter().filter(|l| l["source"] == "OSV").collect();
+    assert_eq!(osv.len(), 1, "{osv:?}");
+    assert_eq!(osv[0]["how"], "online");
+    // both components still get the answer
+    let on: Vec<&str> = record["statements"].as_array().unwrap().iter().filter(|x| x["id"] == "CVE-2018-16525").map(|x| s(&x["component"])).collect();
+    assert_eq!(on.len(), 2, "{on:?}");
+}

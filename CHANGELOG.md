@@ -2,6 +2,43 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.6.1 (2026-12-23)
+
+Fixes from the first live `--cve` scan of an STM32F3 firmware (FreeRTOS
+10.0.1 with the `ARM_CM4F` port): 5 vulnerabilities showed as affected, and
+only 2 are.
+
+- FreeRTOS vulnerabilities that only affect ports using the MPU are decided
+  from the build: `vex-hints.json` lists them with `mpu` (CVE-2021-43997,
+  CVE-2024-28115, CVE-2026-77234, CVE-2026-77237), and a FreeRTOS record it
+  does not list counts too when its description says only MPU ports are
+  affected. The linker map says which port is in the image. A port without the
+  MPU and no MPU wrapper code linked: not affected
+  (`vulnerable_code_not_present`), with the port named. An MPU port, linked MPU
+  wrappers or `portUSING_MPU_WRAPPERS` 1: affected. An ARMv8-M port goes by
+  `configENABLE_MPU` in `FreeRTOSConfig.h` (under investigation when it is not
+  set to 0 or 1). A record that also needs a `FreeRTOSConfig.h` setting is not
+  affected when it is off or left at FreeRTOS's default (CVE-2026-77237 needs
+  `configUSE_QUEUE_SETS` 1). No linker map: under investigation. CVE-2021-43997
+  was decided from file names before and now follows the same rule. On the F3
+  firmware CVE-2026-77234, CVE-2026-77237 and CVE-2024-28115 are now not
+  affected; CVE-2021-31571 and CVE-2021-32020 stay affected.
+- GCC and newlib have CPEs, so their known vulnerabilities are looked up:
+  `cpe:2.3:a:gnu:gcc` for the compiler and `cpe:2.3:a:newlib_project:newlib`
+  for newlib's C and maths libraries (as the NVD names them), when their
+  version is known, also when it is set under `overrides`. The CPEs are in the
+  SPDX and CycloneDX documents too. libgcc and libstdc++ are not looked up
+  again (their records are the compiler's), and libgloss has no CPE. A GCC
+  record in range is under investigation: the compiler is not in the image.
+- A CPE criterion for another processor (target_hw such as `arm64`) no longer
+  matches, and a record whose range is a date (as the NVD gives some GCC
+  records) is under investigation instead of compared as a version.
+- OSV is asked once per query: components that share a package URL (an
+  STM32Cube package's HAL and its CMSIS-RTOS2 wrapper) no longer list the same
+  lookup twice.
+- Advisory links are listed once in `firmware.vex.cdx.json` (the NVD lists a
+  link once for each organisation that added it).
+
 ## 0.6.0 (2026-12-22)
 
 CycloneDX export, known vulnerabilities (CVEs) and VEX: Flashwarden is a CVE

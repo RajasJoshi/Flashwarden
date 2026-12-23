@@ -739,6 +739,27 @@ fn toolchain(build: &Build) -> Vec<Component> {
     components
 }
 
+/// The NVD's CPE for GCC and newlib's C and maths libraries, when their
+/// version is known (0.6.1), so that their known vulnerabilities are looked
+/// up. libgcc and libstdc++ come with GCC: its records are listed once, under
+/// the compiler. libgloss (nosys, rdimon) has no CPE of its own.
+pub fn toolchain_cpe(comp: &mut Component) {
+    if comp.category != "toolchain" || comp.cpe.is_some() {
+        return;
+    }
+    let Some(version) = comp.version.clone().filter(|v| !v.is_empty()) else { return };
+    let product = if comp.key == "gcc" {
+        "gnu:gcc"
+    } else if NEWLIB_CPE_KEY.is_match(&comp.key) {
+        "newlib_project:newlib"
+    } else {
+        return;
+    };
+    comp.cpe = Some(format!("cpe:2.3:a:{product}:{version}:*:*:*:*:*:*:*"));
+}
+
+static NEWLIB_CPE_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^newlib-(c|g|m)(_nano)?$").unwrap());
+
 /// Object files the linker used that no compiled source accounts for: the
 /// toolchain's startup objects, and objects handed over without source.
 fn loose_objects(build: &Build, arena: &mut Vec<Component>, components: &[usize], warnings: &mut Vec<String>) -> Vec<usize> {
@@ -1974,6 +1995,9 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
     }
     let added = loose_objects(build, &mut arena, &components, &mut warnings);
     components.extend(added);
+    for &i in &components {
+        toolchain_cpe(&mut arena[i]);
+    }
     binary_libraries(&config.libraries, &mut arena, &components, &mut warnings);
     let added = opaque(config, &base, &mut arena, &components, &mut warnings, &mut incomplete);
     components.extend(added);
@@ -1993,6 +2017,7 @@ pub fn scan(build: &Build, config: &Config, prints: &IndexMap<String, Package>) 
                 let (purl, cpe) = identify::with_version(comp.purl.as_deref(), comp.cpe.as_deref(), v);
                 comp.purl = purl;
                 comp.cpe = cpe;
+                toolchain_cpe(comp);
                 let unknown_note = format!("{}: version unknown", comp.name);
                 warnings.retain(|w| *w != unknown_note);
             }

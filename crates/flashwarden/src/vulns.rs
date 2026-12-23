@@ -18,6 +18,13 @@
 //! and components without a version are never called clean: they get
 //! under_investigation. flashwarden.yaml's `vex` entries override any of it,
 //! with a reason.
+//!
+//! 0.6.1: vulnerabilities that only affect FreeRTOS ports using the MPU are
+//! decided from which port the linker map shows in the image and from
+//! FreeRTOSConfig.h (`mpu` hints, and the record's own description as a
+//! fallback); a CPE criterion for another processor (target_hw, such as
+//! arm64) does not match firmware for 32-bit Arm, and a range given as a date
+//! is never compared with a version.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -163,6 +170,8 @@ pub struct CpeRange {
     pub start_excluding: Option<String>,
     pub end_including: Option<String>,
     pub end_excluding: Option<String>,
+    /// The CPE's target_hw, when it names a processor (arm64, x86 ...).
+    pub target_hw: Option<String>,
 }
 
 /// Versions (tags) of a git repository an OSV record lists as affected.
@@ -206,6 +215,24 @@ pub fn cpe_parts(cpe: &str) -> Option<(String, String, Option<String>)> {
     Some((fields[3].to_lowercase(), fields[4].to_lowercase(), version))
 }
 
+/// The target_hw field of a CPE 2.3 name, when it names one.
+pub fn cpe_target_hw(cpe: &str) -> Option<String> {
+    let fields: Vec<&str> = cpe.split(':').collect();
+    fields.get(11).map(|f| f.replace('\\', "").to_lowercase()).filter(|f| !matches!(f.as_str(), "*" | "-" | ""))
+}
+
+/// Order-keeping without repeats: NVD lists a link once for each
+/// organisation that added it.
+fn unique(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 fn text(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
@@ -246,17 +273,20 @@ pub fn from_nvd(cve: &Value, source: &str) -> Option<Advisory> {
             }
         }
     }
-    adv.references = cve.get("references").and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get("url"))).take(10).collect();
+    adv.references =
+        unique(cve.get("references").and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get("url")))).into_iter().take(10).collect();
     fn walk(node: &Value, out: &mut Vec<CpeRange>) {
         for m in node.get("cpeMatch").and_then(Value::as_array).into_iter().flatten() {
             if m.get("vulnerable").and_then(Value::as_bool) != Some(true) {
                 continue;
             }
-            let Some((vendor, product, version)) = m.get("criteria").and_then(Value::as_str).and_then(cpe_parts) else { continue };
+            let criteria = m.get("criteria").and_then(Value::as_str).unwrap_or("");
+            let Some((vendor, product, version)) = cpe_parts(criteria) else { continue };
             out.push(CpeRange {
                 vendor,
                 product,
                 version,
+                target_hw: cpe_target_hw(criteria),
                 start_including: text(m.get("versionStartIncluding")),
                 start_excluding: text(m.get("versionStartExcluding")),
                 end_including: text(m.get("versionEndIncluding")),
@@ -278,7 +308,7 @@ pub fn from_nvd(cve: &Value, source: &str) -> Option<Advisory> {
 /// CPE ranges from OSV events: introduced, fixed, last_affected.
 fn ranges_from_events(cpe: &str, events: &[Value], out: &mut Vec<CpeRange>) {
     let Some((vendor, product, version)) = cpe_parts(cpe) else { return };
-    let mut range = CpeRange { vendor, product, version, ..Default::default() };
+    let mut range = CpeRange { vendor, product, version, target_hw: cpe_target_hw(cpe), ..Default::default() };
     for e in events {
         if let Some(v) = text(e.get("introduced")).filter(|v| v != "0") {
             range.start_including = Some(v);
@@ -329,7 +359,8 @@ pub fn from_osv(v: &Value, source: &str) -> Option<Advisory> {
             break;
         }
     }
-    adv.references = v.get("references").and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get("url"))).take(10).collect();
+    adv.references =
+        unique(v.get("references").and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get("url")))).into_iter().take(10).collect();
     for affected in v.get("affected").and_then(Value::as_array).into_iter().flatten() {
         let versions: Vec<String> = affected.get("versions").and_then(Value::as_array).into_iter().flatten().filter_map(|x| text(Some(x))).collect();
         for range in affected.get("ranges").and_then(Value::as_array).into_iter().flatten() {
@@ -455,7 +486,24 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     Ordering::Equal
 }
 
+/// Processors a CPE's target_hw can name for firmware for 32-bit Arm.
+const ARM32: [&str; 8] = ["arm", "arm32", "aarch32", "armv6-m", "armv7", "armv7-m", "armv8-m", "thumb"];
+
+static DATE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
+
 impl CpeRange {
+    /// Whether the criterion can apply to firmware for 32-bit Arm: no
+    /// target_hw, or one naming 32-bit Arm (not arm64, x86 ...).
+    pub fn fits_target(&self) -> bool {
+        self.target_hw.as_deref().is_none_or(|hw| ARM32.contains(&hw) || hw.starts_with("cortex-m") || hw.starts_with("cortex_m"))
+    }
+
+    /// A bound given as a date (the NVD does that for some GCC records),
+    /// which cannot be compared with a version.
+    pub fn dated(&self) -> bool {
+        [&self.start_including, &self.start_excluding, &self.end_including, &self.end_excluding].iter().any(|b| b.as_deref().is_some_and(|b| DATE.is_match(b)))
+    }
+
     /// Whether this version is in the range.
     pub fn covers(&self, version: &str) -> bool {
         use std::cmp::Ordering::*;
@@ -605,11 +653,27 @@ impl Report {
 #[derive(Clone, Debug, Deserialize)]
 struct Hint {
     ids: Vec<String>,
+    #[serde(default)]
     files: Vec<String>,
     #[serde(default)]
     anywhere: bool,
+    /// Only FreeRTOS ports that use the MPU are affected (0.6.1).
+    #[serde(default)]
+    mpu: bool,
+    /// FreeRTOSConfig.h settings it also needs (0.6.1).
+    #[serde(default)]
+    config: Vec<ConfigNeed>,
     #[serde(rename = "where")]
     place: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ConfigNeed {
+    #[serde(rename = "macro")]
+    name: String,
+    value: String,
+    /// FreeRTOS's value when FreeRTOSConfig.h leaves it out.
+    default: Option<String>,
 }
 
 static HINTS: LazyLock<Vec<Hint>> = LazyLock::new(|| {
@@ -630,8 +694,181 @@ fn listing(names: &[String]) -> String {
     shown
 }
 
+// --- FreeRTOS ports and the MPU (0.6.1) -------------------------------------
+
+/// The FreeRTOS ports and code that use the MPU: the ARMv7-M MPU ports (and
+/// other *_MPU ports) and the MPU wrappers, built only for them.
+const MPU_FILES: [&str; 3] = ["*_MPU/*", "*mpu_wrappers*", "*/Common/mpu_*"];
+/// ARMv8-M ports: they use the MPU when configENABLE_MPU is 1.
+const ARMV8M_PORTS: [&str; 6] = ["*ARM_CM23*/*", "*ARM_CM33*/*", "*ARM_CM35P*/*", "*ARM_CM55*/*", "*ARM_CM85*/*", "*ARMv8M*/*"];
+
+/// A record whose description says only ports with the MPU are affected,
+/// for FreeRTOS records the hints do not list.
+static MPU_ONLY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\bMPU[- ]enabled ports?\b|\bMPU ports?\b|\bports? with (the )?(memory protect(ed|ion) unit|MPU)\b|configENABLE_MPU").unwrap()
+});
+static MPU_ANY: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\ball ports\b|\bany port\b|\bnon[- ]MPU\b|\bwithout (the |an )?MPU\b|\bwhether or not\b").unwrap());
+
+/// FreeRTOSConfig.h's #defines: name -> value, None when it defines a name
+/// with different values (in #if branches), which is then not known.
+#[derive(Clone, Debug, Default)]
+pub struct RtosConfig {
+    pub file: String,
+    pub values: BTreeMap<String, Option<String>>,
+}
+
+impl RtosConfig {
+    pub fn parse(file: &str, text: &str) -> Self {
+        static DEFINE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*#\s*define\s+(\w+)\s+(.+?)\s*$").unwrap());
+        static BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?s)/\*.*?\*/").unwrap());
+        let text = BLOCK.replace_all(text, " ");
+        let mut values: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for line in text.lines() {
+            let line = line.split("//").next().unwrap_or("");
+            let Some(m) = DEFINE.captures(line) else { continue };
+            let mut v = m[2].trim().to_string();
+            while v.starts_with('(') && v.ends_with(')') {
+                v = v[1..v.len() - 1].trim().to_string();
+            }
+            if v.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                v = v.trim_end_matches(['u', 'U', 'l', 'L']).to_string();
+            }
+            match values.get(&m[1]) {
+                Some(Some(old)) if *old != v => {
+                    values.insert(m[1].to_string(), None);
+                }
+                Some(_) => {}
+                None => {
+                    values.insert(m[1].to_string(), Some(v));
+                }
+            }
+        }
+        RtosConfig { file: file.into(), values }
+    }
+
+    /// Some(value) when set once; Some(None) when set to different values;
+    /// None when not set.
+    fn get(&self, name: &str) -> Option<Option<&str>> {
+        self.values.get(name).map(|v| v.as_deref())
+    }
+}
+
+/// The build's FreeRTOSConfig.h: one included by linked code if any, else
+/// the first found.
+fn rtos_config(inventory: &Inventory) -> Option<RtosConfig> {
+    let mut found: Vec<&crate::scan::File> =
+        inventory.components.iter().flat_map(|c| c.files.values()).filter(|f| f.name.rsplit('/').next() == Some("FreeRTOSConfig.h")).collect();
+    found.sort_by_key(|f| f.linked != Some(true));
+    let f = found.first()?;
+    let text = util::read_text(&f.path).ok()?;
+    Some(RtosConfig::parse(&f.name, &text))
+}
+
+/// Whether the firmware uses a FreeRTOS port with the MPU, and why.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mpu {
+    Used(String),
+    NotUsed(String),
+    Unknown(String),
+}
+
+/// From the FreeRTOS component's port files in the linker map, and
+/// FreeRTOSConfig.h.
+pub fn mpu_state(comp: &Component, config: Option<&RtosConfig>) -> Mpu {
+    let set = |name: &str| config.and_then(|c| c.get(name));
+    let mpu_files: Vec<&crate::scan::File> = comp.files.values().filter(|f| f.kind == "source" && file_matches(&f.name, &pats(&MPU_FILES))).collect();
+    let linked_mpu: Vec<String> = mpu_files.iter().filter(|f| f.linked == Some(true)).map(|f| f.name.clone()).collect();
+    if !linked_mpu.is_empty() {
+        return Mpu::Used(format!("MPU code is linked into the image: {}", listing(&linked_mpu)));
+    }
+    let file = config.map(|c| c.file.clone()).unwrap_or_default();
+    if set("portUSING_MPU_WRAPPERS") == Some(Some("1")) {
+        return Mpu::Used(format!("{file} sets portUSING_MPU_WRAPPERS to 1"));
+    }
+    let ports: Vec<&crate::scan::File> =
+        comp.files.values().filter(|f| f.kind == "source" && f.name.contains("portable/") && !f.name.contains("/MemMang/")).collect();
+    if ports.is_empty() {
+        return Mpu::Unknown("no FreeRTOS port source is part of this build, so which port the firmware uses is not known".into());
+    }
+    if ports.iter().any(|f| f.linked.is_none()) {
+        return Mpu::Unknown("with no linker map it is not known which FreeRTOS port is in the image".into());
+    }
+    let linked: Vec<String> = ports.iter().filter(|f| f.linked == Some(true)).map(|f| f.name.clone()).collect();
+    if linked.is_empty() {
+        return Mpu::Unknown("no FreeRTOS port file is linked into the image, so which port the firmware uses is not known".into());
+    }
+    let shown = listing(&linked);
+    let enable = set("configENABLE_MPU");
+    if linked.iter().any(|n| file_matches(n, &pats(&ARMV8M_PORTS))) {
+        return match enable {
+            Some(Some("1")) => Mpu::Used(format!("the linked port ({shown}) is an ARMv8-M port and {file} sets configENABLE_MPU to 1")),
+            Some(Some("0")) => Mpu::NotUsed(format!("the linked port ({shown}) is an ARMv8-M port and {file} sets configENABLE_MPU to 0")),
+            _ if config.is_none() => Mpu::Unknown(format!(
+                "the linked port ({shown}) is an ARMv8-M port, which uses the MPU when configENABLE_MPU is 1, and no FreeRTOSConfig.h was found"
+            )),
+            _ => Mpu::Unknown(format!(
+                "the linked port ({shown}) is an ARMv8-M port, which uses the MPU when configENABLE_MPU is 1, and {file} does not set it to 0 or 1"
+            )),
+        };
+    }
+    if matches!(enable, Some(Some(v)) if v != "0") || enable == Some(None) {
+        return Mpu::Unknown(format!(
+            "{file} sets configENABLE_MPU, though the linked port ({shown}) has no MPU support; check which port the firmware is meant to use"
+        ));
+    }
+    let wrappers = if mpu_files.is_empty() { "no MPU wrapper code is built" } else { "the MPU wrapper code is not linked" };
+    Mpu::NotUsed(format!("the linked port is {shown}, a port without MPU support, and {wrappers} (linker map)"))
+}
+
+fn pats(list: &[&str]) -> Vec<String> {
+    list.iter().map(|p| p.to_string()).collect()
+}
+
+/// What a match is based on.
+struct Found<'a> {
+    version_known: bool,
+    /// The versions the record covers, in words.
+    range: Option<&'a str>,
+    /// The record gives the range as a date.
+    dated: bool,
+}
+
+/// Status for a vulnerability that only ports using the MPU have.
+/// `place` None: the record's description is what says so.
+fn evaluate_mpu(inventory: &Inventory, comp: &Component, place: Option<&str>, needs: &[ConfigNeed]) -> (String, Option<String>, String) {
+    let config = rtos_config(inventory);
+    let only = match place {
+        Some(p) => format!("only FreeRTOS ports that use the MPU are affected (the vulnerable code is in {p})"),
+        None => "the record's description says only FreeRTOS ports that use the MPU are affected".to_string(),
+    };
+    match mpu_state(comp, config.as_ref()) {
+        Mpu::NotUsed(why) => ("not_affected".into(), Some("vulnerable_code_not_present".into()), format!("{only}; {why}")),
+        Mpu::Unknown(why) => ("under_investigation".into(), None, format!("{only}; {why}")),
+        Mpu::Used(why) => {
+            for need in needs {
+                let Some(cfg) = &config else { continue };
+                let (value, how) = match cfg.get(&need.name) {
+                    Some(Some(v)) => (Some(v.to_string()), format!("{} sets it to {v}", cfg.file)),
+                    Some(None) => (None, String::new()),
+                    None => (need.default.clone(), format!("{} leaves it out, so it is {}", cfg.file, need.default.as_deref().unwrap_or("not set"))),
+                };
+                if value.as_ref().is_some_and(|v| *v != need.value) {
+                    return (
+                        "not_affected".into(),
+                        Some("vulnerable_code_not_present".into()),
+                        format!("{only}, and it also needs {} set to {}; {why}, but {how}", need.name, need.value),
+                    );
+                }
+            }
+            ("affected".into(), None, format!("{only}; {why}"))
+        }
+    }
+}
+
 /// Status, justification and why, from the build evidence.
-fn evaluate(inventory: &Inventory, comp: &Component, adv: &Advisory, version_known: bool, range: Option<&str>) -> (String, Option<String>, String) {
+fn evaluate(inventory: &Inventory, comp: &Component, adv: &Advisory, found: &Found) -> (String, Option<String>, String) {
+    let range = found.range;
     let ua = |d: String| ("under_investigation".to_string(), None, d);
     if comp.binary_only() {
         return ua(format!(
@@ -639,14 +876,29 @@ fn evaluate(inventory: &Inventory, comp: &Component, adv: &Advisory, version_kno
             comp.name
         ));
     }
-    if !version_known {
+    if !found.version_known {
         return ua(format!(
             "{} has no known version, so whether this copy has the fix cannot be told automatically; check it by hand{}",
             comp.name,
             range.map(|r| format!(" (affected: {r})")).unwrap_or_default()
         ));
     }
-    if let Some(hint) = HINTS.iter().find(|h| h.ids.iter().any(|i| *i == adv.id || adv.aliases.contains(i))) {
+    if found.dated {
+        return ua(format!(
+            "the record gives the affected versions by date ({}), which cannot be compared with {} {}; check the advisory",
+            range.unwrap_or("a date"),
+            comp.name,
+            comp.version.as_deref().unwrap_or("")
+        ));
+    }
+    let hint = HINTS.iter().find(|h| h.ids.iter().any(|i| *i == adv.id || adv.aliases.contains(i)));
+    if let Some(hint) = hint.filter(|h| h.mpu) {
+        return evaluate_mpu(inventory, comp, Some(&hint.place), &hint.config);
+    }
+    if hint.is_none() && comp.key == "freertos-kernel" && adv.description.as_deref().is_some_and(|d| MPU_ONLY.is_match(d) && !MPU_ANY.is_match(d)) {
+        return evaluate_mpu(inventory, comp, None, &[]);
+    }
+    if let Some(hint) = hint.filter(|h| !h.files.is_empty()) {
         let pool: Vec<&Component> = if hint.anywhere { inventory.components.iter().collect() } else { vec![comp] };
         let files: Vec<&crate::scan::File> = pool.iter().flat_map(|c| c.files.values()).filter(|f| file_matches(&f.name, &hint.files)).collect();
         if !files.is_empty() {
@@ -674,6 +926,14 @@ fn evaluate(inventory: &Inventory, comp: &Component, adv: &Advisory, version_kno
     }
     if comp.version_from.as_deref() == Some("inferred") {
         return ua(format!("{}'s version was inferred by comparing its files with upstream; confirm it first", comp.name));
+    }
+    if comp.category == "toolchain" && comp.key == "gcc" {
+        return ua(format!(
+            "{} {} is in the affected range{}; GCC is the compiler, not code in the image, so this matters only if the flaw changes the code it generates for this target and these build options; check the advisory",
+            comp.name,
+            comp.version.as_deref().unwrap_or(""),
+            range.map(|r| format!(" ({r})")).unwrap_or_default()
+        ));
     }
     let sources: Vec<&crate::scan::File> = comp.files.values().filter(|f| f.kind == "source").collect();
     if comp.category != "toolchain" && !sources.is_empty() && sources.iter().all(|f| f.linked == Some(false)) && comp.linked_bytes.unwrap_or(0) == 0 {
@@ -912,6 +1172,9 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
     let cache = cache_dir();
     let mut by_target: BTreeMap<usize, Vec<Advisory>> = BTreeMap::new();
     let mut failed: BTreeMap<usize, String> = BTreeMap::new();
+    // OSV answers by request: components sharing a package URL (an STM32Cube
+    // package's HAL and its CMSIS-RTOS2 wrapper) are looked up once (0.6.1).
+    let mut osv_asked: BTreeMap<String, Option<Vec<Value>>> = BTreeMap::new();
 
     // NVD: one lookup per vendor:product, compared with each version here.
     let mut nvd: BTreeMap<(String, String), Option<Vec<Advisory>>> = BTreeMap::new();
@@ -951,7 +1214,7 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                 failed.insert(t.index, "the NVD lookup failed".into());
             }
             for adv in pool {
-                if adv.cpe.iter().any(|r| r.vendor == vp.0 && r.product == vp.1) {
+                if adv.cpe.iter().any(|r| r.vendor == vp.0 && r.product == vp.1 && r.fits_target()) {
                     found.push(adv.clone());
                 }
             }
@@ -976,15 +1239,29 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                     t.tag.as_ref().map(|tag| json!({"package": {"name": repo, "ecosystem": "GIT"}, "version": tag}))
                 };
                 if let Some(request) = request {
-                    let key = &util::sha256_bytes(request.to_string().as_bytes())[..16];
-                    let path = cache.join("osv").join(format!("{key}.json"));
-                    let (results, how) = lookup(&path, options, &osv_base, &request, || osv_fetch(&osv_base, &request));
-                    let query = match (&t.commit, &t.tag) {
-                        (Some(c), _) => format!("{} at commit {}", repo.trim_start_matches("https://"), &c[..12]),
-                        (None, Some(tag)) => format!("{} {tag}", repo.trim_start_matches("https://")),
-                        _ => repo.clone(),
+                    let asked = request.to_string();
+                    let results = match osv_asked.get(&asked) {
+                        Some(earlier) => earlier.clone(),
+                        None => {
+                            let key = &util::sha256_bytes(asked.as_bytes())[..16];
+                            let path = cache.join("osv").join(format!("{key}.json"));
+                            let (results, how) = lookup(&path, options, &osv_base, &request, || osv_fetch(&osv_base, &request));
+                            let query = match (&t.commit, &t.tag) {
+                                (Some(c), _) => format!("{} at commit {}", repo.trim_start_matches("https://"), &c[..12]),
+                                (None, Some(tag)) => format!("{} {tag}", repo.trim_start_matches("https://")),
+                                _ => repo.clone(),
+                            };
+                            report.lookups.push(Lookup {
+                                source: "OSV".into(),
+                                query,
+                                ok: results.is_some(),
+                                records: results.as_ref().map_or(0, Vec::len),
+                                how,
+                            });
+                            osv_asked.insert(asked, results.clone());
+                            results
+                        }
                     };
-                    report.lookups.push(Lookup { source: "OSV".into(), query, ok: results.is_some(), records: results.as_ref().map_or(0, Vec::len), how });
                     match results {
                         Some(r) => {
                             looked = true;
@@ -1003,7 +1280,12 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             }
         }
         if t.cpe.is_none() && t.repo.is_none() {
-            report.not_checked.push((comp.name.clone(), "no CPE or package URL to look it up by".into()));
+            let why = if comp.category == "toolchain" && ["libgcc", "libstdc++"].contains(&comp.key.as_str()) {
+                "part of GCC: its known vulnerabilities are looked up for the compiler, GNU Arm Embedded GCC (gnu:gcc)"
+            } else {
+                "no CPE or package URL to look it up by"
+            };
+            report.not_checked.push((comp.name.clone(), why.into()));
             continue;
         }
         if !looked {
@@ -1033,12 +1315,15 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
         for adv in found {
             let mut range_text: Option<String> = None;
             let mut fixed: Option<String> = None;
+            let mut dated = false;
             let matched = if adv.matched_by_source {
                 true
             } else {
                 let mut hit = false;
                 if let Some(vp) = &t.cpe {
-                    for r in adv.cpe.iter().filter(|r| r.vendor == vp.0 && r.product == vp.1) {
+                    let ranges: Vec<&CpeRange> = adv.cpe.iter().filter(|r| r.vendor == vp.0 && r.product == vp.1 && r.fits_target()).collect();
+                    // a range that compares wins over one given as a date
+                    for r in ranges.iter().filter(|r| !r.dated()) {
                         let covers = match &t.version {
                             Some(v) => r.covers(v),
                             None => true,
@@ -1048,6 +1333,13 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                             range_text = Some(r.describe());
                             fixed = r.end_excluding.clone();
                             break;
+                        }
+                    }
+                    if !hit {
+                        if let Some(r) = ranges.iter().find(|r| r.dated()) {
+                            hit = true;
+                            dated = true;
+                            range_text = Some(r.describe());
                         }
                     }
                 }
@@ -1091,9 +1383,15 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                 if s.range.is_none() {
                     s.range = range_text;
                 }
+                for r in &adv.references {
+                    if !s.references.contains(r) {
+                        s.references.push(r.clone());
+                    }
+                }
                 continue;
             }
-            let (status, justification, detail) = evaluate(inventory, comp, adv, t.version.is_some(), range_text.as_deref());
+            let found = Found { version_known: t.version.is_some(), range: range_text.as_deref(), dated };
+            let (status, justification, detail) = evaluate(inventory, comp, adv, &found);
             seen.insert(adv.id.clone(), report.statements.len());
             report.statements.push(Statement {
                 id: adv.id.clone(),
@@ -1268,7 +1566,7 @@ pub fn vex_cyclonedx(report: &Report, inventory: &Inventory, build: &Build) -> V
         if let Some(r) = recommendation(s) {
             v.insert("recommendation".into(), json!(r));
         }
-        let advisories: Vec<Value> = s.references.iter().filter(|u| u.starts_with("http")).map(|u| json!({"url": u})).collect();
+        let advisories: Vec<Value> = unique(s.references.iter().filter(|u| u.starts_with("http")).cloned()).into_iter().map(|u| json!({"url": u})).collect();
         if !advisories.is_empty() {
             v.insert("advisories".into(), Value::Array(advisories));
         }
@@ -1510,5 +1808,107 @@ mod tests {
         assert!(file_matches("portable/GCC/ARM_CM4_MPU/port.c", &["*_MPU/*".to_string()]));
         assert!(file_matches("portable/MemMang/heap_4.c", &["heap_4.c".to_string()]));
         assert!(!file_matches("portable/GCC/ARM_CM4F/port.c", &["*_MPU/*".to_string()]));
+        let h = HINTS.iter().find(|h| h.ids.contains(&"CVE-2026-77237".to_string())).unwrap();
+        assert!(h.mpu && h.config[0].name == "configUSE_QUEUE_SETS" && h.config[0].default.as_deref() == Some("0"));
+        assert!(HINTS.iter().filter(|h| h.mpu).count() >= 4);
+    }
+
+    #[test]
+    fn target_hw_and_dated_ranges() {
+        let cpe = "cpe:2.3:a:gnu:gcc:*:*:*:*:*:*:arm64:*";
+        assert_eq!(cpe_target_hw(cpe).as_deref(), Some("arm64"));
+        assert_eq!(cpe_target_hw("cpe:2.3:a:gnu:gcc:*:*:*:*:*:*:*:*"), None);
+        let r = CpeRange { target_hw: Some("arm64".into()), end_excluding: Some("2023-09-12".into()), ..Default::default() };
+        assert!(!r.fits_target() && r.dated());
+        assert!(CpeRange { target_hw: Some("arm".into()), ..Default::default() }.fits_target());
+        assert!(CpeRange::default().fits_target() && !CpeRange { end_excluding: Some("10.4.3".into()), ..Default::default() }.dated());
+    }
+
+    #[test]
+    fn references_are_listed_once() {
+        let cve = json!({"id": "CVE-2021-31571", "references": [{"url": "https://x.example/a", "source": "cve@mitre.org"}, {"url": "https://x.example/a", "source": "af854a3a"}, {"url": "https://x.example/b"}]});
+        assert_eq!(from_nvd(&cve, "NVD").unwrap().references, vec!["https://x.example/a", "https://x.example/b"]);
+    }
+
+    #[test]
+    fn freertos_config_values() {
+        let c = RtosConfig::parse(
+            "Core/Inc/FreeRTOSConfig.h",
+            "/* #define configENABLE_MPU 1 */\n#define configUSE_QUEUE_SETS ( 1U ) // on\n#define configTOTAL_HEAP_SIZE ((size_t)15360)\n#if A\n#define configTICK 1\n#else\n#define configTICK 2\n#endif\n",
+        );
+        assert_eq!(c.get("configUSE_QUEUE_SETS"), Some(Some("1")));
+        assert_eq!(c.get("configENABLE_MPU"), None);
+        assert_eq!(c.get("configTICK"), Some(None));
+        assert_eq!(c.get("configTOTAL_HEAP_SIZE"), Some(Some("(size_t)15360")));
+    }
+
+    fn rtos(files: &[(&str, Option<bool>)]) -> Component {
+        let mut c = Component::new("freertos-kernel", "FreeRTOS-Kernel", "third-party");
+        for (name, linked) in files {
+            c.files.insert(
+                PathBuf::from(name),
+                crate::scan::File {
+                    path: PathBuf::from(name),
+                    name: name.to_string(),
+                    sha256: String::new(),
+                    license: None,
+                    kind: "source".into(),
+                    classification: String::new(),
+                    linked: *linked,
+                    copyrights: vec![],
+                    bytes: None,
+                    refers_to_license_file: false,
+                    template: None,
+                },
+            );
+        }
+        c
+    }
+
+    #[test]
+    fn mpu_from_the_linked_port() {
+        let cfg = |text: &str| RtosConfig::parse("FreeRTOSConfig.h", text);
+        let cm4f = rtos(&[("tasks.c", Some(true)), ("portable/GCC/ARM_CM4F/port.c", Some(true)), ("portable/Common/mpu_wrappers.c", Some(false))]);
+        assert!(matches!(mpu_state(&cm4f, None), Mpu::NotUsed(w) if w.contains("ARM_CM4F/port.c") && w.contains("MPU wrapper code is not linked")));
+        assert!(matches!(mpu_state(&cm4f, Some(&cfg("#define configENABLE_MPU 1\n"))), Mpu::Unknown(_)));
+        assert!(matches!(mpu_state(&cm4f, Some(&cfg("#define portUSING_MPU_WRAPPERS 1\n"))), Mpu::Used(_)));
+        let mpu = rtos(&[("portable/GCC/ARM_CM4_MPU/port.c", Some(true))]);
+        assert!(matches!(mpu_state(&mpu, None), Mpu::Used(w) if w.contains("ARM_CM4_MPU")));
+        let v8 = rtos(&[("portable/GCC/ARM_CM33_NTZ/non_secure/port.c", Some(true))]);
+        assert!(matches!(mpu_state(&v8, Some(&cfg("#define configENABLE_MPU 0\n"))), Mpu::NotUsed(_)));
+        assert!(matches!(mpu_state(&v8, Some(&cfg("#define configENABLE_MPU 1\n"))), Mpu::Used(_)));
+        assert!(matches!(mpu_state(&v8, None), Mpu::Unknown(_)));
+        assert!(matches!(mpu_state(&rtos(&[("portable/GCC/ARM_CM4F/port.c", None)]), None), Mpu::Unknown(w) if w.contains("no linker map")));
+        assert!(matches!(mpu_state(&rtos(&[("tasks.c", Some(true))]), None), Mpu::Unknown(_)));
+    }
+
+    #[test]
+    fn mpu_only_descriptions() {
+        let yes = |d: &str| MPU_ONLY.is_match(d) && !MPU_ANY.is_match(d);
+        assert!(yes("might allow an unprivileged task on MPU-enabled ports to execute code in privileged kernel context"));
+        assert!(yes("These issues affect ARMv7-M MPU ports, and ARMv8-M ports with Memory Protected Unit (MPU) support enabled"));
+        assert!(!yes("The kernel in Amazon Web Services FreeRTOS before 10.4.3 has an integer overflow in queue.c"));
+        assert!(!yes("affects all ports, MPU ports included"));
+    }
+
+    #[test]
+    fn known_cpes_for_gcc_and_newlib() {
+        let mut gcc = Component::new("gcc", "GNU Arm Embedded GCC", "toolchain");
+        gcc.version = Some("14.3.1".into());
+        crate::scan::toolchain_cpe(&mut gcc);
+        assert_eq!(gcc.cpe.as_deref(), Some("cpe:2.3:a:gnu:gcc:14.3.1:*:*:*:*:*:*:*"));
+        let mut libc = Component::new("newlib-c_nano", "newlib libc_nano (nano)", "toolchain");
+        libc.version = Some("4.5.0".into());
+        crate::scan::toolchain_cpe(&mut libc);
+        assert_eq!(libc.cpe.as_deref(), Some("cpe:2.3:a:newlib_project:newlib:4.5.0:*:*:*:*:*:*:*"));
+        for key in ["libgcc", "newlib-nosys"] {
+            let mut c = Component::new(key, key, "toolchain");
+            c.version = Some("1".into());
+            crate::scan::toolchain_cpe(&mut c);
+            assert_eq!(c.cpe, None, "{key}");
+        }
+        let mut unversioned = Component::new("gcc", "GNU Arm Embedded GCC", "toolchain");
+        crate::scan::toolchain_cpe(&mut unversioned);
+        assert_eq!(unversioned.cpe, None);
     }
 }
