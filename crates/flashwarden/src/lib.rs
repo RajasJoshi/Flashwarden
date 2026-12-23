@@ -21,6 +21,7 @@ pub mod fingerprints;
 pub mod gnu;
 pub mod identify;
 pub mod libraries;
+pub mod linux;
 pub mod quality;
 pub mod scan;
 pub mod settings;

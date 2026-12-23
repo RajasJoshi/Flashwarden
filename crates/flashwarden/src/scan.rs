@@ -111,6 +111,50 @@ pub struct Component {
     pub modified: Option<Modified>,
     /// Its entry in a supplier SBOM (0.5.2).
     pub supplier_sbom: Option<supplier::Matched>,
+    /// Linux images (0.7.0): more CPEs it is known by (Yocto's CVE_PRODUCT
+    /// can name several, such as curl and libcurl), looked up beside `cpe`.
+    pub more_cpes: Vec<String>,
+    /// The version to compare with vulnerability records, when it differs
+    /// from `version` (Yocto's 6.6.52+git is 6.6.52) (0.7.0).
+    pub cve_version: Option<String>,
+    /// What it is in a Linux image: operating-system (the kernel), firmware
+    /// (a boot loader) or application; None: a library (0.7.0).
+    pub purpose: Option<String>,
+    /// Linux images: the packages of it installed in the image (0.7.0).
+    pub packages: Vec<ImagePackage>,
+    /// Yocto: the layer of its recipe (0.7.0).
+    pub layer: Option<String>,
+    /// What the build system itself says about known vulnerabilities of it:
+    /// Yocto's CVE_STATUS and patches, Buildroot's IGNORE_CVES (0.7.0).
+    pub build_statuses: Vec<BuildStatus>,
+}
+
+/// A binary package installed in a Linux image (0.7.0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImagePackage {
+    pub name: String,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    /// Deployed beside the root file system (a kernel image, a boot loader):
+    /// the files deployed.
+    pub files: Vec<String>,
+}
+
+/// One vulnerability as the build system records it for a component (0.7.0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BuildStatus {
+    pub id: String,
+    /// fixed, not_affected or affected.
+    pub status: String,
+    pub justification: Option<String>,
+    /// Why, in words, with where the build system says so.
+    pub reason: String,
+    /// Yocto or Buildroot.
+    pub by: String,
+    /// For an unpatched one: the build's own copy of the record.
+    pub description: Option<String>,
+    pub score: Option<f64>,
+    pub vector: Option<String>,
 }
 
 /// A copied library changed after it was copied.
@@ -244,6 +288,9 @@ impl Component {
                     "toolchain" => "check the release notes of your toolchain",
                     "opaque" => "set its version in flashwarden.yaml",
                     "prebuilt" => "declare it under 'opaque' in flashwarden.yaml with its version and source",
+                    _ if self.identity_from == "yocto" || self.identity_from == "buildroot" => {
+                        "the build gives no version for it; set one under 'overrides' in flashwarden.yaml"
+                    }
                     _ => "no record of where it came from; set its version in flashwarden.yaml, or declare its folder under 'vendored' with 'source' and 'copied_on'",
                 }
                 .to_string(),
@@ -297,6 +344,8 @@ impl Component {
             "library-list" => "library list",
             "upstream" => "upstream LICENSE file",
             "supplier-sbom" => "supplier SBOM",
+            "yocto" => "Yocto's license.manifest",
+            "buildroot" => "Buildroot's package information",
             "defaults" => "defaults.yaml",
             "cli" => "--license",
             _ => "package",
@@ -426,6 +475,14 @@ pub struct Inventory {
     pub out_of_scope: Vec<OutOfScopeRow>,
     /// Tips for the person running the scan: printed, never written to a file.
     pub hints: Vec<String>,
+    /// Linux images (0.7.0): Yocto or Buildroot; None for firmware.
+    pub system: Option<String>,
+    /// Linux images: the target's processor (aarch64, arm, x86_64 ...), to
+    /// match a CPE's target_hw; None for firmware (32-bit Arm), "unknown"
+    /// when it could not be told, so that any target_hw matches (0.7.0).
+    pub target_arch: Option<String>,
+    /// Linux images: what the scan read, as (what, file) (0.7.0).
+    pub inputs: Vec<(String, String)>,
 }
 
 /// A folder flashwarden.yaml leaves out of scope, and what that did.

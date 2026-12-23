@@ -2,6 +2,51 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.7.0 (2026-12-23)
+
+Linux images built with Yocto or Buildroot: the same SBOM, CycloneDX, CVE
+and VEX output as for MCU firmware, read from what those build systems
+already write.
+
+- `scan --yocto BUILD` reads a Yocto image (the build folder, TMPDIR, its
+  deploy folder or a `license.manifest`; `--yocto-image NAME` picks the image).
+  `license.manifest` gives every package with its recipe, version and licence;
+  packages are grouped by recipe (package groups left out) and
+  `image_license.manifest` adds the kernel and boot loader deployed beside the
+  root file system. The JSON of the `cve-check` or `vex` class
+  (`deploy/images/<machine>/<image>.json`, or `--yocto-cve FILE`) adds each
+  recipe's CPE products (`CVE_PRODUCT`, all of them looked up) and its
+  patched, ignored (`CVE_STATUS`) and unpatched vulnerabilities. Without it a
+  recipe's CPE product is its name with any vendor, as in Yocto.
+- `scan --buildroot OUTPUT` reads a Buildroot output folder: `make show-info`'s
+  JSON (`show-info.json`, or `--show-info FILE`) for target packages with
+  version, licences, `cpe-id`, `IGNORE_CVES`, download location and
+  dependencies; `legal-info/manifest.csv` when there is no show-info (no CPEs).
+  Host packages are left out.
+- VEX: a Yocto patch is `fixed` (naming the patch), `CVE_STATUS` and
+  Buildroot's `IGNORE_CVES` are `not_affected`, stated "by Yocto" or "by
+  Buildroot"; a vulnerability Yocto reports unpatched is affected, or under
+  investigation when the records compared here do not put the version in
+  range. OpenVEX statements for a `not_affected` with no VEX justification
+  (Yocto's `disputed`, for example) give no justification and say why in the
+  impact statement.
+- Versions such as Yocto's `6.6.52+git` are compared as `6.6.52`. A CPE
+  criterion for another processor does not match: the processor comes from
+  Yocto's cross compiler recipe or Buildroot's `BR2_ARCH`. A CPE vendor of `*`
+  matches any vendor.
+- Licence names (`GPLv2`, `GPL-2.0+`, `GPL-2.0-with-GCC-exception`,
+  Buildroot's "GPL-2.0+ (programs), LGPL-2.1+ (libraries)") become SPDX
+  expressions, using the SPDX License List IDs now bundled in
+  `data/spdx-licenses.txt`; names that are not SPDX IDs become `LicenseRef-`.
+- The image is the root element with purpose `operatingSystem` (CycloneDX
+  `operating-system`), the kernel is marked as the operating system and boot
+  loaders as firmware; a component with several CPEs lists all of them.
+  `scan.json` gains `system`, `target_arch` and `inputs`, and its components
+  `cpe`, `layer` and `packages`; `evidence.json` lists the packages.
+- Firmware scans are unchanged (their output is the same as 0.6.1's).
+- Vulnerability lookups now count each statement once per component, so a
+  component looked up by two CPEs is not stated twice.
+
 ## 0.6.1 (2026-12-23)
 
 Fixes from the first live `--cve` scan of an STM32F3 firmware (FreeRTOS
