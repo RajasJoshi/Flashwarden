@@ -483,6 +483,9 @@ pub struct Inventory {
     pub target_arch: Option<String>,
     /// Linux images: what the scan read, as (what, file) (0.7.0).
     pub inputs: Vec<(String, String)>,
+    /// Linux images: the files the kernel was compiled from, to narrow its
+    /// vulnerabilities down (0.7.1).
+    pub kernel_sources: Option<crate::kernel::Sources>,
 }
 
 /// A folder flashwarden.yaml leaves out of scope, and what that did.

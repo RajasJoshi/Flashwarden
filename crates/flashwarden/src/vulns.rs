@@ -26,7 +26,7 @@
 //! arm64) does not match firmware for 32-bit Arm, and a range given as a date
 //! is never compared with a version.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
@@ -65,6 +65,7 @@ pub const SOURCES: [&str; 2] = ["nvd", "osv"];
 pub const MAX_AGE_HOURS: i64 = 24;
 const NVD_URL: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
 const OSV_URL: &str = "https://api.osv.dev";
+const CVE_ORG_URL: &str = "https://cveawg.mitre.org/api/cve";
 
 /// How to look up vulnerabilities.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,6 +77,9 @@ pub struct Options {
     pub sources: Vec<String>,
     /// Vulnerability data files: NVD API 2.0 JSON, OSV JSON, or folders of OSV files.
     pub data: Vec<PathBuf>,
+    /// A clone of the kernel CNA's vulns repository, for the files each
+    /// kernel CVE names (0.7.1); else CVE.org's records, one per CVE.
+    pub kernel_vulns: Option<PathBuf>,
 }
 
 impl Options {
@@ -174,6 +178,43 @@ pub struct CpeRange {
     pub target_hw: Option<String>,
 }
 
+/// Versions of a package (crates.io ...) an OSV record lists as affected (0.7.1).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackageAffected {
+    pub ecosystem: String,
+    pub name: String,
+    pub versions: Vec<String>,
+    /// (introduced, fixed, last_affected) of SEMVER and ECOSYSTEM ranges.
+    pub ranges: Vec<(Option<String>, Option<String>, Option<String>)>,
+}
+
+impl PackageAffected {
+    pub fn covers(&self, version: &str) -> Option<String> {
+        use std::cmp::Ordering::*;
+        if self.versions.iter().any(|v| compare_versions(v, version) == Equal) {
+            return Some(format!("version {version}"));
+        }
+        for (introduced, fixed, last) in &self.ranges {
+            let from = introduced.as_ref().is_none_or(|i| matches!(compare_versions(version, i), Greater | Equal));
+            let below = match (fixed, last) {
+                (Some(f), _) => compare_versions(version, f) == Less,
+                (None, Some(l)) => matches!(compare_versions(version, l), Less | Equal),
+                (None, None) => true,
+            };
+            if from && below {
+                let range = CpeRange {
+                    start_including: introduced.clone(),
+                    end_excluding: fixed.clone(),
+                    end_including: if fixed.is_none() { last.clone() } else { None },
+                    ..Default::default()
+                };
+                return Some(range.describe());
+            }
+        }
+        None
+    }
+}
+
 /// Versions (tags) of a git repository an OSV record lists as affected.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GitAffected {
@@ -197,6 +238,8 @@ pub struct Advisory {
     pub references: Vec<String>,
     pub cpe: Vec<CpeRange>,
     pub git: Vec<GitAffected>,
+    /// Packages it affects, by ecosystem and name (0.7.1).
+    pub packages: Vec<PackageAffected>,
     /// The online source matched it to the component itself (OSV).
     pub matched_by_source: bool,
 }
@@ -363,6 +406,34 @@ pub fn from_osv(v: &Value, source: &str) -> Option<Advisory> {
         unique(v.get("references").and_then(Value::as_array).into_iter().flatten().filter_map(|r| text(r.get("url")))).into_iter().take(10).collect();
     for affected in v.get("affected").and_then(Value::as_array).into_iter().flatten() {
         let versions: Vec<String> = affected.get("versions").and_then(Value::as_array).into_iter().flatten().filter_map(|x| text(Some(x))).collect();
+        if let (Some(ecosystem), Some(name)) = (text(affected.pointer("/package/ecosystem")), text(affected.pointer("/package/name"))) {
+            let mut p = PackageAffected { ecosystem, name, versions: versions.clone(), ranges: Vec::new() };
+            for range in affected.get("ranges").and_then(Value::as_array).into_iter().flatten() {
+                if !matches!(range.get("type").and_then(Value::as_str), Some("SEMVER") | Some("ECOSYSTEM")) {
+                    continue;
+                }
+                let mut current: (Option<String>, Option<String>, Option<String>) = (None, None, None);
+                for e in range.get("events").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(v) = text(e.get("introduced")) {
+                        if current.0.is_some() || current.1.is_some() || current.2.is_some() {
+                            p.ranges.push(std::mem::take(&mut current));
+                        }
+                        current.0 = Some(v).filter(|v| v != "0");
+                    }
+                    if let Some(v) = text(e.get("fixed")) {
+                        current.1 = Some(v);
+                        p.ranges.push(std::mem::take(&mut current));
+                    } else if let Some(v) = text(e.get("last_affected")) {
+                        current.2 = Some(v);
+                        p.ranges.push(std::mem::take(&mut current));
+                    }
+                }
+                if current.0.is_some() {
+                    p.ranges.push(current);
+                }
+            }
+            adv.packages.push(p);
+        }
         for range in affected.get("ranges").and_then(Value::as_array).into_iter().flatten() {
             if range.get("type").and_then(Value::as_str) == Some("GIT") {
                 if let Some(repo) = text(range.get("repo")) {
@@ -574,6 +645,8 @@ struct Target {
     repo: Option<String>,
     tag: Option<String>,
     commit: Option<String>,
+    /// OSV ecosystem and package name, from a pkg:cargo package URL (0.7.1).
+    package: Option<(String, String)>,
 }
 
 /// NVD vendor and product of components the SBOM names no CPE for when
@@ -604,7 +677,8 @@ fn target(index: usize, comp: &Component) -> Target {
     }
     let commit = comp.upstream_commit.clone().filter(|c| c.len() >= 40);
     let version = comp.cve_version.clone().or_else(|| comp.version.clone()).filter(|v| !v.is_empty());
-    Target { index, version, cpe, repo, tag, commit }
+    let package = comp.purl.as_deref().and_then(crate::yocto_spdx::crate_of).map(|(name, _)| ("crates.io".to_string(), name));
+    Target { index, version, cpe, repo, tag, commit, package }
 }
 
 /// The lookups for a component: its CPE (and package URL), then each of its
@@ -617,7 +691,7 @@ fn targets_of(index: usize, comp: &Component) -> Vec<Target> {
             if out.iter().any(|t| t.cpe.as_ref() == Some(&(v.clone(), p.clone()))) {
                 continue;
             }
-            out.push(Target { cpe: Some((v, p)), repo: None, tag: None, commit: None, ..first.clone() });
+            out.push(Target { cpe: Some((v, p)), repo: None, tag: None, commit: None, package: None, ..first.clone() });
         }
     }
     out
@@ -691,6 +765,8 @@ pub struct Report {
     pub online: bool,
     /// Linux images: Yocto or Buildroot, whose records about patches count too (0.7.0).
     pub system: Option<String>,
+    /// Tips for the person running the scan: printed, never written (0.7.1).
+    pub hints: Vec<String>,
 }
 
 impl Report {
@@ -1342,7 +1418,53 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                 }
             }
         }
-        if t.cpe.is_none() && t.repo.is_none() {
+        // crates (0.7.1): data files and OSV, by ecosystem and name
+        if let Some((ecosystem, name)) = &t.package {
+            if !data.is_empty() {
+                looked = true;
+                for adv in &data {
+                    if adv.packages.iter().any(|p| p.ecosystem.eq_ignore_ascii_case(ecosystem) && p.name == *name) {
+                        found.push(adv.clone());
+                    }
+                }
+            }
+            if let (true, Some(version)) = (options.uses("osv"), &t.version) {
+                let request = json!({"package": {"name": name, "ecosystem": ecosystem}, "version": version});
+                let asked = request.to_string();
+                let results = match osv_asked.get(&asked) {
+                    Some(earlier) => earlier.clone(),
+                    None => {
+                        let key = &util::sha256_bytes(asked.as_bytes())[..16];
+                        let path = cache.join("osv").join(format!("{key}.json"));
+                        let (results, how) = lookup(&path, options, &osv_base, &request, || osv_fetch(&osv_base, &request));
+                        report.lookups.push(Lookup {
+                            source: "OSV".into(),
+                            query: format!("{ecosystem} {name} {version}"),
+                            ok: results.is_some(),
+                            records: results.as_ref().map_or(0, Vec::len),
+                            how,
+                        });
+                        osv_asked.insert(asked, results.clone());
+                        results
+                    }
+                };
+                match results {
+                    Some(r) => {
+                        looked = true;
+                        failed.remove(&ti);
+                        found.extend(r.iter().filter_map(|v| from_osv(v, "OSV")).map(|mut a| {
+                            a.matched_by_source = true;
+                            a
+                        }));
+                    }
+                    None if !looked => {
+                        failed.insert(ti, "the OSV lookup failed".into());
+                    }
+                    None => {}
+                }
+            }
+        }
+        if t.cpe.is_none() && t.repo.is_none() && t.package.is_none() {
             let why = if comp.category == "toolchain" && ["libgcc", "libstdc++"].contains(&comp.key.as_str()) {
                 "part of GCC: its known vulnerabilities are looked up for the compiler, GNU Arm Embedded GCC (gnu:gcc)"
             } else {
@@ -1383,7 +1505,12 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
             let mut range_text: Option<String> = None;
             let mut fixed: Option<String> = None;
             let mut dated = false;
+            let package_range = |t: &Target| -> Option<String> {
+                let ((eco, name), v) = (t.package.as_ref()?, t.version.as_ref()?);
+                adv.packages.iter().filter(|p| p.ecosystem.eq_ignore_ascii_case(eco) && p.name == *name).find_map(|p| p.covers(v))
+            };
             let matched = if adv.matched_by_source {
+                range_text = package_range(t);
                 true
             } else {
                 let mut hit = false;
@@ -1408,6 +1535,12 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
                             dated = true;
                             range_text = Some(r.describe());
                         }
+                    }
+                }
+                if !hit {
+                    if let Some(r) = package_range(t) {
+                        hit = true;
+                        range_text = Some(r);
                     }
                 }
                 if !hit {
@@ -1483,6 +1616,7 @@ pub fn check(inventory: &Inventory, rules: &[Rule], options: &Options) -> Result
     }
 
     apply_build_statuses(inventory, &looked_up, &mut report);
+    apply_kernel_sources(inventory, options, &cache, &mut report)?;
     apply_rules(inventory, rules, &mut report);
     let order = |s: &str| match s {
         "affected" => 0,
@@ -1574,6 +1708,125 @@ fn apply_build_statuses(inventory: &Inventory, looked_up: &BTreeSet<usize>, repo
             });
         }
     }
+}
+
+/// Whether a component is the Linux kernel.
+fn is_kernel(comp: &Component) -> bool {
+    comp.cpe.iter().chain(comp.more_cpes.iter()).any(|c| cpe_parts(c).is_some_and(|(_, p, _)| p == "linux_kernel"))
+}
+
+/// One kernel CVE record from CVE.org.
+fn cve_org_fetch(base: &str, id: &str) -> std::result::Result<Vec<Value>, String> {
+    let text = curl(&format!("{}/{id}", base.trim_end_matches('/')), None, None)?;
+    let record: Value = serde_json::from_str(&text).map_err(|e| format!("not a CVE record: {e}"))?;
+    Ok(vec![record])
+}
+
+/// The kernel's compiled sources (0.7.1): a kernel CVE whose files, as the
+/// kernel CNA lists them, are none of the files the kernel was compiled from
+/// is not_affected; one whose files are compiled says which. Only statements
+/// the evidence or the build left affected or to check are changed.
+fn apply_kernel_sources(inventory: &Inventory, options: &Options, cache: &Path, report: &mut Report) -> Result<()> {
+    let kernels: BTreeSet<usize> = inventory.components.iter().enumerate().filter(|(_, c)| is_kernel(c)).map(|(i, _)| i).collect();
+    let open = |s: &Statement| kernels.contains(&s.component) && ["affected", "under_investigation"].contains(&s.status.as_str()) && valid_id(&s.id);
+    let wanted: HashSet<String> = report.statements.iter().filter(|s| open(s)).map(|s| s.id.clone()).collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let Some(compiled) = &inventory.kernel_sources else {
+        report.hints.push(format!(
+            "{} kernel vulnerabilit(ies) are matched by version only: with a list of the files the kernel was compiled from, those in code it does not compile become not_affected",
+            wanted.len()
+        ));
+        return Ok(());
+    };
+    let files: BTreeMap<String, Vec<String>> = match &options.kernel_vulns {
+        Some(dir) => {
+            let read = crate::kernel::read_vulns(&util::resolve(dir), &wanted)?;
+            report.lookups.push(Lookup {
+                source: "kernel CNA".into(),
+                query: format!("{} kernel CVE(s)", wanted.len()),
+                how: format!("file ({})", util::shown(dir)),
+                records: read.len(),
+                ok: true,
+            });
+            read
+        }
+        None => {
+            let base = std::env::var("FLASHWARDEN_CVE_ORG_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| CVE_ORG_URL.into());
+            let mut records: HashMap<String, Value> = HashMap::new();
+            let (mut online, mut cached, mut missing) = (0, 0, 0);
+            let mut sorted: Vec<&String> = wanted.iter().collect();
+            sorted.sort();
+            for id in sorted {
+                let path = cache.join("kernel-cna").join(format!("{id}.json"));
+                let request = json!({"cve": id});
+                let (results, how) = lookup(&path, options, &base, &request, || cve_org_fetch(&base, id));
+                match results.and_then(|r| r.into_iter().next()) {
+                    Some(r) => {
+                        if how == "online" {
+                            online += 1;
+                        } else {
+                            cached += 1;
+                        }
+                        records.insert(id.clone(), r);
+                    }
+                    None => missing += 1,
+                }
+            }
+            let how = match (online, cached, missing) {
+                (_, _, 0) if online == 0 => "cache".to_string(),
+                (_, _, 0) => format!("online ({online}), cache ({cached})"),
+                _ => format!("online ({online}), cache ({cached}), not found or not reachable ({missing})"),
+            };
+            report.lookups.push(Lookup {
+                source: "CVE.org".into(),
+                query: format!("{} kernel CVE(s)", wanted.len()),
+                how,
+                records: records.len(),
+                ok: missing == 0,
+            });
+            if wanted.len() > 50 {
+                report.hints.push(format!(
+                    "{} kernel CVE records were read one by one from CVE.org; with --kernel-vulns DIR (a clone of https://git.kernel.org/pub/scm/linux/security/vulns.git) they are read from your disk",
+                    wanted.len()
+                ));
+            }
+            crate::kernel::from_records(&records)
+        }
+    };
+    let mut no_files = 0;
+    for s in report.statements.iter_mut().filter(|s| open(s)) {
+        let Some(listed) = files.get(&s.id) else {
+            no_files += 1;
+            continue;
+        };
+        match crate::kernel::verdict(listed, compiled) {
+            Some((false, why)) => {
+                s.status = "not_affected".into();
+                s.justification = Some("vulnerable_code_not_present".into());
+                s.detail = why;
+                s.by = "flashwarden".into();
+                if !s.sources.iter().any(|x| x == "kernel CNA") {
+                    s.sources.push("kernel CNA".into());
+                }
+            }
+            Some((true, why)) => {
+                s.detail = format!("{}; {why}", s.detail);
+                if !s.sources.iter().any(|x| x == "kernel CNA") {
+                    s.sources.push("kernel CNA".into());
+                }
+            }
+            None => no_files += 1,
+        }
+    }
+    if no_files > 0 {
+        report.warnings.push(format!(
+            "{no_files} kernel vulnerabilit(ies) have no file list from the kernel CNA, so the kernel's compiled sources ({}) could not narrow them down",
+            compiled.from
+        ));
+    }
+    Ok(())
 }
 
 /// Apply flashwarden.yaml's vex entries.

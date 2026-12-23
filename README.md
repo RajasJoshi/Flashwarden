@@ -33,9 +33,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.7.0-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.7.0_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.7.0_amd64.deb` |
-| `flashwarden-0.7.0-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.7.0-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.7.1-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.7.1_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.7.1_amd64.deb` |
+| `flashwarden-0.7.1-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.7.1-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -48,7 +48,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.7.0 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.7.1 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -177,6 +177,10 @@ flashwarden scan --buildroot output/ --cve -o out/
 | `--yocto-cve FILE` | The `cve-check` or `vex` class's JSON for the image, if it is not in `deploy/images/<machine>/` |
 | `--buildroot OUTPUT` | Buildroot output folder (`O=`), or a Buildroot tree built in place |
 | `--show-info FILE` | `make show-info`'s JSON, if it is not `show-info.json` in the output folder |
+| `--yocto-spdx FILE` | Yocto's SPDX 3 document for the image, if it is not in `deploy/images/<machine>/` (0.7.1) |
+| `--no-yocto-spdx` | Do not read Yocto's SPDX documents (0.7.1) |
+| `--kernel-sources FILE` | The files the kernel was compiled from, one path per line, relative to the kernel source tree (0.7.1) |
+| `--kernel-vulns DIR` | A clone of the kernel CNA's vulns repository, to read kernel CVE records from your disk (0.7.1) |
 
 What is read, and why:
 
@@ -198,6 +202,16 @@ What is read, and why:
   impact statement) and **Unpatched**. Without the JSON each recipe's CPE
   product is its name with any vendor, as Yocto does when `CVE_PRODUCT` is not
   set, and the scan says so.
+- **Yocto's SPDX 3 document** (0.7.1; `create-spdx`, on by default:
+  `deploy/images/<machine>/<image>.rootfs.spdx.json`, or the
+  `.sbom-cve-check.spdx.json` that sbom-cve-check writes): for the recipes
+  `license.manifest` lists, their CPEs (used when no CVE JSON names them),
+  package URLs, supplier, download location and Yocto's VEX statements (they
+  come before the CVE JSON's statuses), and the Rust crates they download.
+  Yocto 6.0 writes SPDX 3 only; SPDX 2.2 output is not read.
+- **Yocto 6.0's sbom-cve-check** (0.7.1): `bitbake-config-build enable-fragment
+  core/yocto/sbom-cve-check` writes `<image>.rootfs.sbom-cve-check.yocto.json`,
+  read like the cve-check JSON.
 - **Buildroot `make show-info`**: each target package with its version,
   licences, `cpe-id`, `IGNORE_CVES` (stated as `not_affected`, by Buildroot),
   download location and dependencies (SPDX `dependsOn`). Host packages are
@@ -226,9 +240,52 @@ image. Without `NVD_API_KEY` the NVD allows one request every 6 seconds and an
 image needs one lookup per CPE product, so the first `--cve` run of a large
 image can take many minutes; answers are cached for 24 hours.
 
-Not yet read: Yocto's own SPDX documents (`create-spdx`), buildhistory and the
-files inside packages; Buildroot's `pkg-stats`. `flashwarden check` and the
-GitHub Action do not build Yocto or Buildroot images.
+### The kernel's compiled sources (0.7.1)
+
+A kernel's known vulnerabilities are matched by version, but most of them are
+in code the kernel configuration does not compile. The kernel's CVE Numbering
+Authority lists, for each CVE it publishes, the files the fix changes. A
+kernel CVE whose files are none of the files the kernel was compiled from is
+`not_affected` (`vulnerable_code_not_present`), and the statement names the
+files; one with a compiled file stays affected and names that file. Yocto's
+own `scripts/contrib/improve_kernel_cve_report.py` uses the same rule.
+
+The compiled files come from, first found:
+
+1. `--kernel-sources FILE`, one path per line (`drivers/net/tun.c`);
+2. Yocto's SPDX for the kernel recipe, with
+   `SPDX_INCLUDE_COMPILED_SOURCES:pn-<kernel recipe> = "1"` in `local.conf`.
+   Use the kernel recipe's own name (`linux-yocto`, `linux-imx`, ...). Yocto
+   reads the list from the kernel's debug information, so the kernel needs
+   `CONFIG_DEBUG_INFO`;
+3. the kbuild `.cmd` files in the kernel build folder: Buildroot's
+   `output/build/linux-<version>/` (scan before `make clean`), Yocto's
+   kernel build folder in `tmp/work`. `rm_work` removes it, so for Yocto
+   either keep the kernel's work folder (`RM_WORK_EXCLUDE += "<kernel recipe>"`)
+   or use the SPDX setting.
+
+The CVE records come from `--kernel-vulns DIR`, a clone of
+`https://git.kernel.org/pub/scm/linux/security/vulns.git` (fast, offline),
+else from CVE.org, one request per kernel CVE in range, cached for 24 hours.
+A CVE with no file list (older CVEs not published by the kernel CNA) is left
+as matched, with a warning. A header counts as compiled when a compiled file
+includes it.
+
+### Rust crates (0.7.1)
+
+Each crates.io crate a recipe or package uses becomes a component with a
+`pkg:cargo` package URL, a dependency from the recipe or package, and an OSV
+(crates.io, RustSec) lookup. The crates come from Yocto's SPDX (crate://
+downloads and pkg:cargo package URLs), else the `Cargo.lock` in the work
+folder of a recipe built with cargo, or in Buildroot's
+`output/build/<pkg>-<version>/`. A `Cargo.lock` lists every crate the build
+could use, build-only ones too. Crates from git or other registries are left
+out with a warning, and crates have no licence in the SBOM.
+
+Not yet read: buildhistory and the files inside packages; Buildroot's
+`pkg-stats` and `utils/generate-cyclonedx` (made from the same show-info);
+OpenWrt. `flashwarden check` and the GitHub Action do not build Yocto or
+Buildroot images.
 
 ## Firmware check
 
@@ -389,7 +446,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.7.0" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.7.1" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -1036,7 +1093,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.7.0-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.7.1-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM
