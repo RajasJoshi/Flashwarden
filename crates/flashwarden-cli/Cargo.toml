@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
-flashwarden = { path = "../flashwarden", version = "0.6.0" }
+flashwarden = { path = "../flashwarden", version = "0.6.1" }
 
 [dev-dependencies]
 serde_json = { version = "1.0", features = ["preserve_order"] }

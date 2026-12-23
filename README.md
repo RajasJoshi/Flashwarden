@@ -31,9 +31,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.6.0-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.6.0_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.6.0_amd64.deb` |
-| `flashwarden-0.6.0-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.6.0-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.6.1-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.6.1_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.6.1_amd64.deb` |
+| `flashwarden-0.6.1-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.6.1-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -46,7 +46,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.6.0 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.6.1 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -304,7 +304,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.6.0" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.6.1" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -715,7 +715,8 @@ third-party and toolchain component:
 
 - **NVD**, by the component's CPE: one query per vendor and product (all its
   CVEs), with the version ranges compared here. For FreeRTOS that is
-  `amazon:freertos`. Without an API key the NVD allows 5 requests in 30
+  `amazon:freertos`; for the toolchain, `gnu:gcc` (the compiler) and
+  `newlib_project:newlib` (newlib's C and maths libraries). Without an API key the NVD allows 5 requests in 30
   seconds, so Flashwarden waits 6 seconds between them; with a key in
   `NVD_API_KEY` (free, from https://nvd.nist.gov/developers/request-an-api-key)
   it waits less. The key is passed to curl on standard input, not on its
@@ -748,7 +749,25 @@ not affected (with a justification), under investigation ("to check" in
   (`heap_4.c`) affected and CVE-2021-31572 (`stream_buffer.c`, not linked) not
   affected, and the 2018 FreeRTOS+TCP vulnerabilities not affected when
   FreeRTOS+TCP is not in the build.
+- Some FreeRTOS vulnerabilities only affect ports that use the MPU (memory
+  protection unit), such as CVE-2024-28115, CVE-2026-77234 and CVE-2026-77237.
+  `vex-hints.json` marks them with `mpu`; a FreeRTOS record the hints do not
+  list counts too when its description says only MPU ports are affected. The
+  linker map says which port is in the image: a port without the MPU (such as
+  `portable/GCC/ARM_CM4F`) with no MPU wrapper code linked makes them **not
+  affected**; an MPU port (`*_MPU`) or linked MPU wrappers make them
+  **affected**; an ARMv8-M port (`ARM_CM23`, `ARM_CM33` ...) goes by
+  `configENABLE_MPU` in `FreeRTOSConfig.h`, and is **under investigation** when
+  it is not set. A record that also needs a setting (CVE-2026-77237 needs
+  `configUSE_QUEUE_SETS` 1) is not affected when `FreeRTOSConfig.h` turns it
+  off or leaves it at FreeRTOS's default. With no linker map they are under
+  investigation.
 - A component that is compiled but none of it linked: not affected.
+- GCC is the compiler, not code in the image: a GCC record in range is **under
+  investigation**, to check whether it changes the code generated for your
+  target. libgcc and libstdc++ come with GCC and are not looked up again. A
+  CPE criterion for another processor (such as `arm64`) does not match, and a
+  record whose range is a date rather than a version is under investigation.
 - Binary-only components (prebuilt libraries, `opaque` entries) and
   components with no version: **under investigation**, never clean. A
   component with no version gets every known vulnerability of its product to
@@ -932,7 +951,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.6.0-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.6.1-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM
