@@ -2,6 +2,36 @@
 
 Versions up to 0.3.4 were released as MCUSBOM.
 
+## 0.7.2 (2026-12-24)
+
+OpenWrt images, read from the SBOM OpenWrt writes itself, and one SBOM for a
+product with several parts. Firmware, Yocto and Buildroot scans are unchanged
+(their output is the same as 0.7.1's).
+
+- `scan --openwrt BUILD` reads an OpenWrt image (the build tree, a target
+  folder `bin/targets/<target>/<subtarget>`, or an image's `.bom.cdx.json` or
+  `.manifest`; `--openwrt-profile NAME` picks the image, `--openwrt-sbom FILE`
+  gives the SBOM). The source is OpenWrt's own CycloneDX SBOM of the image
+  (`<image>.bom.cdx.json`, written with `CONFIG_JSON_CYCLONEDX_SBOM` since
+  OpenWrt 24.10): every installed package with its version, licence, CPE and
+  type, and the kernel. OpenWrt's CPE 2.2 names become CPE 2.3, licence
+  expressions that OpenWrt 24.10 split into names are joined again, and kernel
+  modules are left to the kernel's lookup. Without the SBOM the image's
+  `.manifest` and `tmp/.packageinfo` give the same facts, as OpenWrt's own
+  script reads them. `tmp/.packageinfo` adds the packages' dependencies,
+  `profiles.json` the target, version and processor.
+- The vulnerability lookups, VEX and `vex:` overrides work as for Yocto and
+  Buildroot, and the 0.7.1 kernel rule reads the `.cmd` files of
+  OpenWrt's kernel build folder (`build_dir/target-*/linux-*/linux-<version>`),
+  or `--kernel-sources`.
+- `flashwarden merge PART PART... -o OUT` merges the CycloneDX output of the
+  parts' scans (each with `--cyclonedx` or `--cve`) into `product.cdx.json`,
+  with each part as a component holding its own components,
+  `product.vex.cdx.json` and `product.openvex.json` with every part's
+  statements pointing into it, and a `summary.md`. `--product`,
+  `--product-version` and `--supplier` name the product. The parts' SPDX
+  documents are not merged.
+
 ## 0.7.1 (2026-12-23)
 
 Linux images: Yocto 6.0's SPDX 3 and sbom-cve-check output, kernel

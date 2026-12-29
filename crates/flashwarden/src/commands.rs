@@ -14,10 +14,10 @@ use crate::libraries::{self, Defaults, Library};
 use crate::scan::{self, Inventory};
 use crate::settings::{self, CliValues};
 use crate::yaml::Yaml;
-use crate::{compiledb, cubeide, cyclonedx, fingerprints, linux, spdx3, upstream, util, vulns, zephyr, Error, Result, VERSION};
+use crate::{compiledb, cubeide, cyclonedx, fingerprints, linux, openwrt, spdx3, upstream, util, vulns, zephyr, Error, Result, VERSION};
 
 /// The options of `flashwarden scan`. Exactly one of cubeide, zephyr, make,
-/// cmake, yocto and buildroot names the build.
+/// cmake, yocto, buildroot and openwrt names the build.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScanOptions {
@@ -44,6 +44,13 @@ pub struct ScanOptions {
     pub buildroot: Option<PathBuf>,
     /// With buildroot: `make show-info`'s JSON, if not show-info.json in the output folder.
     pub show_info: Option<PathBuf>,
+    /// An OpenWrt build tree (TOPDIR), a target folder (bin/targets/<target>/<subtarget>),
+    /// or an image's .bom.cdx.json or .manifest (0.7.2).
+    pub openwrt: Option<PathBuf>,
+    /// With openwrt: the image's profile, when the target folder holds several.
+    pub openwrt_profile: Option<String>,
+    /// With openwrt: OpenWrt's CycloneDX SBOM of the image, if not found.
+    pub openwrt_sbom: Option<PathBuf>,
     pub config: Option<String>,
     pub build_dir: Option<PathBuf>,
     pub compile_commands: Option<PathBuf>,
@@ -127,13 +134,14 @@ pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
         ("cmake", &args.cmake),
         ("yocto", &args.yocto),
         ("buildroot", &args.buildroot),
+        ("openwrt", &args.openwrt),
     ]
     .iter()
     .filter(|(_, v)| v.is_some())
     .map(|(k, _)| *k)
     .collect();
     if given.len() != 1 {
-        return Err(Error::msg("give one of --cubeide, --zephyr, --make, --cmake, --yocto or --buildroot"));
+        return Err(Error::msg("give one of --cubeide, --zephyr, --make, --cmake, --yocto, --buildroot or --openwrt"));
     }
     if let Some(bad) = args.cve_source.iter().find(|s| !vulns::SOURCES.contains(&s.as_str())) {
         return Err(Error::msg(format!("unknown vulnerability source '{bad}' (known: {})", vulns::SOURCES.join(", "))));
@@ -141,8 +149,8 @@ pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
     if args.yocto.is_none() && (args.yocto_image.is_some() || args.yocto_cve.is_some() || args.yocto_spdx.is_some() || args.no_yocto_spdx) {
         return Err(Error::msg("--yocto-image, --yocto-cve, --yocto-spdx and --no-yocto-spdx: only with --yocto"));
     }
-    if args.yocto.is_none() && args.buildroot.is_none() && (args.kernel_sources.is_some() || args.kernel_vulns.is_some()) {
-        return Err(Error::msg("--kernel-sources and --kernel-vulns: only with --yocto or --buildroot"));
+    if args.yocto.is_none() && args.buildroot.is_none() && args.openwrt.is_none() && (args.kernel_sources.is_some() || args.kernel_vulns.is_some()) {
+        return Err(Error::msg("--kernel-sources and --kernel-vulns: only with --yocto, --buildroot or --openwrt"));
     }
     if args.yocto_spdx.is_some() && args.no_yocto_spdx {
         return Err(Error::msg("--yocto-spdx and --no-yocto-spdx: give one or the other"));
@@ -150,7 +158,10 @@ pub fn run_scan(args: &ScanOptions, quiet: bool) -> Result<Vec<ScanRecord>> {
     if args.buildroot.is_none() && args.show_info.is_some() {
         return Err(Error::msg("--show-info: only with --buildroot"));
     }
-    if args.yocto.is_some() || args.buildroot.is_some() {
+    if args.openwrt.is_none() && (args.openwrt_profile.is_some() || args.openwrt_sbom.is_some()) {
+        return Err(Error::msg("--openwrt-profile and --openwrt-sbom: only with --openwrt"));
+    }
+    if args.yocto.is_some() || args.buildroot.is_some() || args.openwrt.is_some() {
         return Ok(vec![run_linux(args, &path_map, quiet)?]);
     }
     let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
@@ -425,15 +436,19 @@ fn firmware_only(args: &ScanOptions) -> Vec<&'static str> {
     .collect()
 }
 
-/// Scan a Linux image built with Yocto or Buildroot and write its files
-/// (0.7.0): the same files as for firmware.
+/// Scan a Linux image built with Yocto, Buildroot (0.7.0) or OpenWrt (0.7.2)
+/// and write its files: the same files as for firmware.
 fn run_linux(args: &ScanOptions, _path_map: &[(String, String)], quiet: bool) -> Result<ScanRecord> {
     let wrong = firmware_only(args);
     if !wrong.is_empty() {
-        return Err(Error::msg(format!("{}: only for firmware builds, not with --yocto or --buildroot", wrong.join(", "))));
+        return Err(Error::msg(format!("{}: only for firmware builds, not with --yocto, --buildroot or --openwrt", wrong.join(", "))));
     }
     let output = args.output.clone().unwrap_or_else(|| PathBuf::from("flashwarden-out"));
     let image = match (&args.yocto, &args.buildroot) {
+        _ if args.openwrt.is_some() => openwrt::read_openwrt(
+            args.openwrt.as_deref().unwrap_or(Path::new(".")),
+            &openwrt::OpenwrtOptions { profile: args.openwrt_profile.clone(), sbom: args.openwrt_sbom.clone() },
+        )?,
         (Some(p), _) => linux::read_yocto_with(
             p,
             &linux::YoctoOptions {
@@ -444,7 +459,7 @@ fn run_linux(args: &ScanOptions, _path_map: &[(String, String)], quiet: bool) ->
             },
         )?,
         (_, Some(p)) => linux::read_buildroot(p, args.show_info.as_deref())?,
-        _ => return Err(Error::msg("give --yocto or --buildroot")),
+        _ => return Err(Error::msg("give --yocto, --buildroot or --openwrt")),
     };
     let mut image = image;
     if let Some(list) = &args.kernel_sources {

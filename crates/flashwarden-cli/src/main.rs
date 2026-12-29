@@ -13,7 +13,7 @@ use flashwarden::{validate, VERSION};
 #[command(
     name = "flashwarden",
     subcommand_required = false,
-    about = "Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware (STM32CubeIDE, Zephyr, Make and CMake builds) and Linux images (Yocto, Buildroot)",
+    about = "Firmware SBOM and security tooling: SPDX 3.0.1 SBOMs for MCU firmware (STM32CubeIDE, Zephyr, Make and CMake builds) and Linux images (Yocto, Buildroot, OpenWrt)",
     disable_version_flag = true,
     infer_long_args = true
 )]
@@ -42,10 +42,12 @@ enum Command {
     Check(CheckArgs),
     /// Check SPDX 3.0.1 or CycloneDX 1.6 files offline: the official JSON schema and references (and spdx-python-model, if installed)
     Validate(ValidateArgs),
+    /// Merge the scans of a product's parts (e.g. an OpenWrt image and an MCU's firmware) into one CycloneDX SBOM and VEX
+    Merge(MergeArgs),
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("source").required(true).args(["cubeide", "zephyr", "make", "cmake", "yocto", "buildroot"])))]
+#[command(group(ArgGroup::new("source").required(true).args(["cubeide", "zephyr", "make", "cmake", "yocto", "buildroot", "openwrt"])))]
 struct ScanArgs {
     /// STM32CubeIDE project folder (build it first)
     #[arg(long, value_name = "DIR")]
@@ -74,10 +76,10 @@ struct ScanArgs {
     /// With --yocto: do not read Yocto's SPDX documents (as 0.7.0)
     #[arg(long)]
     no_yocto_spdx: bool,
-    /// With --yocto or --buildroot: the files the kernel was compiled from, one per line (default: from Yocto's SPDX or the kernel build's .cmd files)
+    /// With --yocto, --buildroot or --openwrt: the files the kernel was compiled from, one per line (default: from Yocto's SPDX or the kernel build's .cmd files)
     #[arg(long, value_name = "FILE")]
     kernel_sources: Option<PathBuf>,
-    /// With --yocto or --buildroot: a clone of the kernel CNA's vulns repository (default: CVE.org, one record per kernel CVE)
+    /// With --yocto, --buildroot or --openwrt: a clone of the kernel CNA's vulns repository (default: CVE.org, one record per kernel CVE)
     #[arg(long, value_name = "DIR")]
     kernel_vulns: Option<PathBuf>,
     /// Buildroot output folder (O=), or a Buildroot tree built in place; needs show-info.json (make show-info > show-info.json) or legal-info
@@ -86,6 +88,15 @@ struct ScanArgs {
     /// With --buildroot: the JSON that make show-info writes (default: show-info.json in the output folder)
     #[arg(long, value_name = "FILE")]
     show_info: Option<PathBuf>,
+    /// OpenWrt build tree, a target folder (bin/targets/<target>/<subtarget>), or an image's .bom.cdx.json or .manifest; reads OpenWrt's own CycloneDX SBOM (CONFIG_JSON_CYCLONEDX_SBOM), else the image's manifest
+    #[arg(long, value_name = "BUILD")]
+    openwrt: Option<PathBuf>,
+    /// With --openwrt: the image's profile, e.g. bananapi_bpi-r4 (default: the only one, else the newest)
+    #[arg(long, value_name = "NAME")]
+    openwrt_profile: Option<String>,
+    /// With --openwrt: OpenWrt's CycloneDX SBOM of the image, if it is not in the target folder
+    #[arg(long, value_name = "FILE")]
+    openwrt_sbom: Option<PathBuf>,
     /// CubeIDE build configuration, e.g. Release
     #[arg(long)]
     config: Option<String>,
@@ -351,6 +362,24 @@ struct CheckArgs {
 }
 
 #[derive(Args)]
+struct MergeArgs {
+    /// Scan output folders (each with firmware.cdx.json: scan with --cyclonedx or --cve), or CycloneDX JSON files
+    #[arg(required = true, num_args = 2.., value_name = "PART")]
+    parts: Vec<PathBuf>,
+    /// The product's name (default: the parts' names joined with " + ")
+    #[arg(long)]
+    product: Option<String>,
+    /// The product's version
+    #[arg(long = "product-version", value_name = "VERSION")]
+    version: Option<String>,
+    /// The product's supplier (default: the parts' supplier, if they all name the same)
+    #[arg(long)]
+    supplier: Option<String>,
+    #[arg(short, long, default_value = "flashwarden-merged")]
+    output: PathBuf,
+}
+
+#[derive(Args)]
 struct ValidateArgs {
     /// SPDX 3.0.1 JSON-LD or CycloneDX 1.6 JSON files
     #[arg(required = true)]
@@ -380,6 +409,9 @@ fn scan(a: ScanArgs) -> ExitCode {
         kernel_vulns: a.kernel_vulns,
         buildroot: a.buildroot,
         show_info: a.show_info,
+        openwrt: a.openwrt,
+        openwrt_profile: a.openwrt_profile,
+        openwrt_sbom: a.openwrt_sbom,
         config: a.config,
         build_dir: a.build_dir,
         compile_commands: a.compile_commands,
@@ -553,6 +585,25 @@ fn run_check(a: CheckArgs) -> ExitCode {
     }
 }
 
+fn run_merge(a: MergeArgs) -> ExitCode {
+    let options = flashwarden::merge::MergeOptions { parts: a.parts, product: a.product, version: a.version, supplier: a.supplier, output: Some(a.output) };
+    match flashwarden::merge::run_merge(&options) {
+        Ok(record) => {
+            for (name, components, affected, triage) in &record.parts {
+                println!("{name}: {components} component(s), {affected} affected, {triage} under investigation");
+            }
+            for file in &record.wrote {
+                println!("Wrote {}", file.display());
+            }
+            for w in &record.warnings {
+                eprintln!("flashwarden: warning: {w}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => error(e),
+    }
+}
+
 fn run_validate(a: ValidateArgs) -> ExitCode {
     let mut failed = false;
     for file in &a.files {
@@ -586,7 +637,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let Some(command) = cli.command else {
-        eprintln!("flashwarden: error: give a command: scan, check, library, fingerprints or validate (see --help)");
+        eprintln!("flashwarden: error: give a command: scan, check, library, fingerprints, validate or merge (see --help)");
         return ExitCode::from(2);
     };
     match command {
@@ -595,6 +646,7 @@ fn main() -> ExitCode {
         Command::Library(a) => library(a),
         Command::Check(a) => run_check(a),
         Command::Validate(a) => run_validate(a),
+        Command::Merge(a) => run_merge(a),
     }
 }
 

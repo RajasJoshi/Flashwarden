@@ -4,6 +4,9 @@
 //! It writes SPDX 3.0.1 SBOMs from the build itself (STM32CubeIDE managed
 //! builds, Zephyr, Make and CMake), using the linker map and the compiler's
 //! dependency files as evidence, and checks a project's code with `check`.
+//! Linux images built with Yocto, Buildroot or OpenWrt are read from what
+//! their build systems write ([`linux`], [`openwrt`]), and the parts of a
+//! product can be merged into one SBOM ([`merge`]).
 //! It can also write the SBOM as CycloneDX 1.6, look up known
 //! vulnerabilities of its components and write VEX statements ([`vulns`]).
 //!
@@ -24,6 +27,8 @@ pub mod identify;
 pub mod kernel;
 pub mod libraries;
 pub mod linux;
+pub mod merge;
+pub mod openwrt;
 pub mod quality;
 pub mod scan;
 pub mod settings;
