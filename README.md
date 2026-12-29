@@ -17,7 +17,10 @@ which vulnerabilities reach the image; see
 Handles **C firmware, bare metal or FreeRTOS, built with STM32CubeIDE managed
 builds, Makefiles or CMake** (STM32CubeMX's Makefile and CMake projects
 included), and **Zephyr** build folders, and (0.7.0) **Linux images built
-with Yocto or Buildroot**; see [Linux images](#linux-images-yocto-and-buildroot).
+with Yocto, Buildroot or (0.7.2) OpenWrt**; see
+[Linux images](#linux-images-yocto-buildroot-and-openwrt). A product with
+several parts, such as an OpenWrt router with an MCU beside it, gets one SBOM
+with `flashwarden merge`; see [Products with several parts](#products-with-several-parts-072).
 `flashwarden check` builds the
 project, writes and checks its SBOM and runs code checks (compiler warnings,
 cppcheck with optional MISRA, clang-tidy, complexity, stack usage), locally or
@@ -33,9 +36,9 @@ else to install. Download a file from the
 
 | File | Install |
 | --- | --- |
-| `flashwarden-0.7.1-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
-| `flashwarden_0.7.1_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.7.1_amd64.deb` |
-| `flashwarden-0.7.1-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.7.1-1-x86_64.pkg.tar.zst` |
+| `flashwarden-0.7.2-x86_64-linux.tar.gz` (or `aarch64`) | unpack it and put `flashwarden` on your `PATH`, such as in `~/.local/bin` |
+| `flashwarden_0.7.2_amd64.deb` (or `arm64`; Debian, Ubuntu) | `sudo apt install ./flashwarden_0.7.2_amd64.deb` |
+| `flashwarden-0.7.2-1-x86_64.pkg.tar.zst` (Arch Linux) | `sudo pacman -U flashwarden-0.7.2-1-x86_64.pkg.tar.zst` |
 | `PKGBUILD` (Arch Linux, x86_64 or aarch64) | `makepkg -si` in a folder with only that file |
 
 The .deb and Arch packages install `/usr/bin/flashwarden`; the tools
@@ -48,7 +51,7 @@ To build it yourself, with Rust installed ([rustup](https://rustup.rs); on
 Arch `sudo pacman -S rustup` and `rustup default stable`):
 
 ```sh
-cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.7.1 flashwarden-cli
+cargo install --locked --git https://github.com/RajasJoshi/flashwarden --tag v0.7.2 flashwarden-cli
 ```
 
 or `cargo install --locked --path crates/flashwarden-cli` in a clone. Both put
@@ -69,6 +72,7 @@ flashwarden scan --cmake path/to/build -o out/      # the CMake build folder
 flashwarden scan --cubeide . --config Release --strict --variant eu-868 --build-id "$CI_RUN" -o out/
 flashwarden scan --yocto path/to/build --cve -o out/    # a Yocto image, see Linux images
 flashwarden scan --buildroot path/to/output --cve -o out/
+flashwarden scan --openwrt path/to/openwrt --cve -o out/   # OpenWrt's own SBOM, see OpenWrt
 ```
 
 | Output | Contents |
@@ -149,7 +153,7 @@ cmake -B cmake-build -DCMAKE_TOOLCHAIN_FILE=cmake/gcc-arm-none-eabi.cmake
 cmake --build cmake-build; and flashwarden scan --cmake cmake-build -o out-cmake/
 ```
 
-## Linux images: Yocto and Buildroot
+## Linux images: Yocto, Buildroot and OpenWrt
 
 A Linux image has no linker map; its build system already records what went
 into it. `scan --yocto` and `scan --buildroot` read those records, with no extra
@@ -282,10 +286,89 @@ folder of a recipe built with cargo, or in Buildroot's
 could use, build-only ones too. Crates from git or other registries are left
 out with a warning, and crates have no licence in the SBOM.
 
+### OpenWrt (0.7.2)
+
+OpenWrt writes its own SBOM, so `scan --openwrt` reads it as the source, as
+it reads a supplier's SBOM, and adds what OpenWrt does not: the vulnerability
+lookups and VEX, the kernel's compiled sources, and SPDX 3 and CycloneDX 1.6
+output. With **Create CycloneDX SBOM JSON** (`CONFIG_JSON_CYCLONEDX_SBOM` in
+Global build settings; OpenWrt 24.10 and later, on by default only for
+OpenWrt's release builders, `BUILDBOT`) the image build writes
+`bin/targets/<target>/<subtarget>/<image>.bom.cdx.json`: every package in the
+image with its version, licence (`PKG_LICENSE`), CPE (`PKG_CPE_ID`) and
+type, and the kernel.
+
+```sh
+# the build tree, after make (with CONFIG_JSON_CYCLONEDX_SBOM=y)
+flashwarden scan --openwrt ~/openwrt --cve -o out/
+# one of several images in bin/targets/<target>/<subtarget>/
+flashwarden scan --openwrt ~/openwrt --openwrt-profile bananapi_bpi-r4 --cve -o out/
+# an image's SBOM on its own (no build tree)
+flashwarden scan --openwrt openwrt-24.10.0-mediatek-filogic-bananapi_bpi-r4.bom.cdx.json --cve -o out/
+```
+
+| Option | What it does |
+| --- | --- |
+| `--openwrt BUILD` | The OpenWrt build tree, a target folder (`bin/targets/<target>/<subtarget>`), or an image's `.bom.cdx.json` or `.manifest` |
+| `--openwrt-profile NAME` | The image, by profile or whole name (default: the only one, else the newest, with a warning) |
+| `--openwrt-sbom FILE` | OpenWrt's SBOM of the image, if it is not in the target folder |
+
+What is read:
+
+- **The image's SBOM**: OpenWrt's CPEs are CPE 2.2 names
+  (`cpe:/a:openssl:openssl:3.0.15`) and are written as CPE 2.3; OpenWrt 24.10
+  splits a licence expression into names (`GPL-2.0-or-later`, `OR`, `MIT`),
+  which are joined again; names that only list licences (`GPL-2.0+ MIT`)
+  become `AND`. Kernel modules (`kmod-*`) carry the kernel's version and no
+  CPE: their vulnerabilities are the kernel's.
+- **Without the SBOM** (the option off): the image's `.manifest` (always
+  written; each installed package and its version) with `tmp/.packageinfo`
+  (each package's licence, CPE and category), which is what OpenWrt's own
+  script reads to write the SBOM, so the result is the same. With the
+  manifest alone packages have no licences or CPEs, and only the kernel is
+  looked up.
+- **`tmp/.packageinfo`**, when the build tree is there: the packages'
+  dependencies (SPDX `dependsOn`).
+- **`profiles.json`** in the target folder: the target, OpenWrt version and
+  processor (else `CONFIG_ARCH` in `.config`).
+- **The kernel build folder**, `build_dir/target-*/linux-<target>_<subtarget>/linux-<version>/`:
+  its kbuild `.cmd` files, for [the kernel's compiled sources](#the-kernels-compiled-sources-071)
+  (`--kernel-sources` and `--kernel-vulns` work as for Yocto and Buildroot).
+
+The package feeds' `Packages.bom.cdx.json` list every package built for a
+feed, not what is in an image; they are read only when given, with a warning.
+OpenWrt has no record of patched or ignored CVEs, so every match comes from
+the lookups; `vex:` entries in `flashwarden.yaml` (beside the build tree, or
+`--settings`) say what you know.
+
 Not yet read: buildhistory and the files inside packages; Buildroot's
-`pkg-stats` and `utils/generate-cyclonedx` (made from the same show-info);
-OpenWrt. `flashwarden check` and the GitHub Action do not build Yocto or
-Buildroot images.
+`pkg-stats` and `utils/generate-cyclonedx` (made from the same show-info).
+`flashwarden check` and the GitHub Action do not build Yocto, Buildroot or
+OpenWrt images.
+
+## Products with several parts (0.7.2)
+
+A device often runs more than one image: a router's OpenWrt image and the
+firmware of an MCU beside it. Scan each part with `--cyclonedx` or `--cve`,
+then merge the scans into one SBOM for the product:
+
+```sh
+flashwarden scan --openwrt ~/openwrt --cve -o out-router/
+flashwarden scan --cubeide mcu/ --config Release --cve -o out-mcu/
+flashwarden merge out-router/ out-mcu/ --product "Gateway X" --product-version 2.1 -o out-product/
+```
+
+| Output | Contents |
+| --- | --- |
+| `product.cdx.json` | CycloneDX 1.6: the product (type `device`), each part as a component holding its own components, and their dependencies |
+| `product.vex.cdx.json` | Every part's vulnerabilities, each pointing into `product.cdx.json` (BOM-Links) |
+| `product.openvex.json` | Every part's OpenVEX statements, with the part in `product.cdx.json` as the product |
+| `summary.md` | Each part with its components and its affected and under-investigation vulnerabilities |
+
+A part's bom-refs keep their names under the part's (`openwrt-...-bananapi-bpi-r4/linux-libopenssl3`).
+`--supplier` names the product's supplier, else the parts' if they agree. A part
+can also be a CycloneDX JSON file. Each part's SPDX document stays as it is,
+as the record of its own build; the merge writes no SPDX.
 
 ## Firmware check
 
@@ -446,7 +529,7 @@ let problems = api::validate(std::path::Path::new("out/firmware.spdx.json"));
 with `_` for `-` (`compile_commands`, `no_defaults`, `path_map` as a list).
 `api::scan()` and `api::check()` take the same options as Rust structs
 (`commands::ScanOptions`, `check::CheckOptions`). Add the crate with
-`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.7.1" }`.
+`flashwarden = { git = "https://github.com/RajasJoshi/flashwarden", tag = "v0.7.2" }`.
 
 `flashwarden validate FILE...` checks any SPDX 3.0.1 JSON-LD file the same
 way the check does (exit code 1 if one fails).
@@ -1093,7 +1176,7 @@ To move over from pipx:
 ```fish
 pipx uninstall flashwarden
 # then install a release file as above, for example on Arch:
-sudo pacman -U flashwarden-0.7.1-1-x86_64.pkg.tar.zst
+sudo pacman -U flashwarden-0.7.2-1-x86_64.pkg.tar.zst
 ```
 
 ## Coming from MCUSBOM

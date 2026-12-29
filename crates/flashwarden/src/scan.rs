@@ -288,7 +288,7 @@ impl Component {
                     "toolchain" => "check the release notes of your toolchain",
                     "opaque" => "set its version in flashwarden.yaml",
                     "prebuilt" => "declare it under 'opaque' in flashwarden.yaml with its version and source",
-                    _ if self.identity_from == "yocto" || self.identity_from == "buildroot" => {
+                    _ if self.identity_from == "yocto" || self.identity_from == "buildroot" || self.identity_from == "openwrt" => {
                         "the build gives no version for it; set one under 'overrides' in flashwarden.yaml"
                     }
                     _ => "no record of where it came from; set its version in flashwarden.yaml, or declare its folder under 'vendored' with 'source' and 'copied_on'",
@@ -346,6 +346,7 @@ impl Component {
             "supplier-sbom" => "supplier SBOM",
             "yocto" => "Yocto's license.manifest",
             "buildroot" => "Buildroot's package information",
+            "openwrt" => "OpenWrt's package information",
             "defaults" => "defaults.yaml",
             "cli" => "--license",
             _ => "package",

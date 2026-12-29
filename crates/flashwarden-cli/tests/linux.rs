@@ -688,7 +688,7 @@ fn linux_only_options() {
     let list = write(t.p("k.txt"), "net/core/sock.c\n");
     let (code, _, stderr) = t.run(&["scan".as_ref(), "--cubeide".as_ref(), t.p("nope").as_os_str(), "--kernel-sources".as_ref(), list.as_os_str()]);
     assert_eq!(code, 1);
-    assert!(stderr.contains("--kernel-sources and --kernel-vulns: only with --yocto or --buildroot"), "{stderr}");
+    assert!(stderr.contains("--kernel-sources and --kernel-vulns: only with --yocto, --buildroot or --openwrt"), "{stderr}");
     let br = buildroot(&t, true);
     let (code, _, stderr) = t.run(&["scan".as_ref(), "--buildroot".as_ref(), br.as_os_str(), "--no-yocto-spdx".as_ref()]);
     assert_eq!(code, 1);

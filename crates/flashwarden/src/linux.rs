@@ -155,7 +155,7 @@ fn license_ref(name: &str) -> String {
 
 /// One licence name as an SPDX licence ID (or ID WITH exception, or a
 /// LicenseRef); and whether it is an SPDX ID or a known alias of one.
-fn license_id(name: &str) -> (String, bool) {
+pub(crate) fn license_id(name: &str) -> (String, bool) {
     let name = name.trim();
     let (current, deprecated) = &*SPDX_IDS;
     if let Some(id) = current.get(&name.to_lowercase()) {
@@ -321,7 +321,7 @@ pub fn cve_version(version: &str) -> String {
 }
 
 /// A CPE 2.3 name; `part` a (application) or o (operating system).
-fn cpe(part: &str, vendor: &str, product: &str, version: Option<&str>) -> String {
+pub(crate) fn cpe(part: &str, vendor: &str, product: &str, version: Option<&str>) -> String {
     let quote = |s: &str| {
         s.chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-' || c == '*' { c.to_string() } else { format!("\\{c}") })
@@ -396,7 +396,7 @@ pub fn arch_family(arch: &str) -> String {
 
 // --- small readers ----------------------------------------------------------
 
-fn read(path: &Path) -> Result<String> {
+pub(crate) fn read(path: &Path) -> Result<String> {
     util::read_text(path).map_err(|e| Error::io(path, e))
 }
 
@@ -419,7 +419,7 @@ fn manifest_blocks(text: &str) -> Vec<IndexMap<String, String>> {
 }
 
 /// The value of an assignment in a Yocto conf file or a Buildroot .config.
-fn assignment(text: &str, name: &str) -> Option<String> {
+pub(crate) fn assignment(text: &str, name: &str) -> Option<String> {
     let re = Regex::new(&format!(r#"(?m)^\s*{}\s*(\?\?=|\?=|:=|=)\s*"([^"]*)""#, regex::escape(name))).ok()?;
     let mut weak = None;
     let mut strong = None;
@@ -472,11 +472,11 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
     rows
 }
 
-fn modified(path: &Path) -> std::time::SystemTime {
+pub(crate) fn modified(path: &Path) -> std::time::SystemTime {
     std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH)
 }
 
-fn finish(mut components: Vec<Component>, deps: &BTreeMap<String, Vec<String>>) -> (Vec<Component>, BTreeMap<String, BTreeSet<String>>) {
+pub(crate) fn finish(mut components: Vec<Component>, deps: &BTreeMap<String, Vec<String>>) -> (Vec<Component>, BTreeMap<String, BTreeSet<String>>) {
     components.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.name.cmp(&b.name)));
     let mut keys: HashSet<String> = HashSet::new();
     for c in components.iter_mut() {
@@ -501,7 +501,15 @@ fn finish(mut components: Vec<Component>, deps: &BTreeMap<String, Vec<String>>) 
     (components, depends)
 }
 
-fn build(system: &str, project: &Path, build_dir: &Path, product: &str, config: &str, outputs: Vec<PathBuf>, parameters: IndexMap<String, String>) -> Build {
+pub(crate) fn build(
+    system: &str,
+    project: &Path,
+    build_dir: &Path,
+    product: &str,
+    config: &str,
+    outputs: Vec<PathBuf>,
+    parameters: IndexMap<String, String>,
+) -> Build {
     let mut settings = Settings { artifact: product.to_string(), ..Default::default() };
     settings.set("build_system", Some(system.to_lowercase()));
     Build {
@@ -524,7 +532,7 @@ fn build(system: &str, project: &Path, build_dir: &Path, product: &str, config: 
 }
 
 /// Files that are the same file once links are followed: listed once.
-fn unique_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn unique_files(files: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     files.into_iter().filter(|f| f.is_file() && seen.insert(f.canonicalize().unwrap_or_else(|_| f.clone()))).collect()
 }
@@ -744,7 +752,7 @@ struct CveEntry {
     statuses: Vec<BuildStatus>,
 }
 
-fn text(v: Option<&Value>) -> Option<String> {
+pub(crate) fn text(v: Option<&Value>) -> Option<String> {
     v.and_then(|x| match x {
         Value::String(s) => Some(s.trim().to_string()),
         Value::Number(n) => Some(n.to_string()),

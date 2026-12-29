@@ -159,6 +159,7 @@ fn license_source(from: &str) -> String {
         "supplier SBOM" => "the supplier's own SBOM (declared by the supplier)",
         "Yocto's license.manifest" => "the recipe's LICENSE, as Yocto's license.manifest lists it for the image's packages (declared by the build)",
         "Buildroot's package information" => "the package's LICENSE as Buildroot gives it (declared by the build)",
+        "OpenWrt's package information" => "the package's PKG_LICENSE as OpenWrt gives it, in its SBOM or package information (declared by the build)",
         "defaults.yaml" => "your defaults.yaml, for all your code (declared)",
         "--license" => "the --license option (declared)",
         "known package" => "the known licence of this package, not read from its files",
