@@ -16,7 +16,7 @@ include = ["src/**", "data/**", "Cargo.toml"]
 [dependencies]
 flate2 = "1.1"
 indexmap = { version = "2.15", features = ["serde"] }
-jsonschema = { version = "0.67", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 regex = "1.13"
 roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }
